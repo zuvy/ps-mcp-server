@@ -39,6 +39,18 @@ describe('defaultPackagePath', () => {
     const { zipPath } = defaultPackagePath('/w/reg_by_site', '0.5.1');
     expect(zipPath).toBe('/w/reg_by_site/dist/reg_by_site-v0.5.1.zip');
   });
+
+  it('honors PS_DIST_PATH for the output dir but keeps the repo name', () => {
+    const old = process.env['PS_DIST_PATH'];
+    process.env['PS_DIST_PATH'] = '/out';
+    try {
+      const { zipPath } = defaultPackagePath('/w/ps-custom-pages/src', '0.50.1');
+      expect(zipPath).toBe('/out/ps-custom-pages-v0.50.1.zip');
+    } finally {
+      if (old === undefined) delete process.env['PS_DIST_PATH'];
+      else process.env['PS_DIST_PATH'] = old;
+    }
+  });
 });
 
 describe('buildPluginZip', () => {

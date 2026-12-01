@@ -146,13 +146,13 @@ export function registerPackageTools(
 
   loggedTool(server,
     'package_plugin',
-    'Build a distributable ZIP from the plugin artifacts root. Runs pre-flight validation (plugin.xml required fields, named query parse errors, duplicate query names) before packaging. Returns the output path and file size.',
+    'Build a distributable ZIP from the plugin artifacts root. Runs pre-flight validation (plugin.xml required fields, named query parse errors, duplicate query names) before packaging. Returns the output path and file size. The default output directory can be overridden with the PS_DIST_PATH environment variable; otherwise the ZIP goes to dist/ at the repo root (beside src/ when plugin.xml lives in src/). The ZIP is named {repoName}-v{version}.zip.',
     {
       outputPath: z
         .string()
         .optional()
         .describe(
-          'Where to write the ZIP. Defaults to {repoRoot}/dist/{repoName}-v{version}.zip, where repoRoot is the parent of src/ when plugin.xml lives in src/, otherwise the dir containing plugin.xml.',
+          'Where to write the ZIP. Overrides PS_DIST_PATH. Defaults to PS_DIST_PATH/{repoName}-v{version}.zip if set, otherwise {repoRoot}/dist/{repoName}-v{version}.zip, where repoRoot is the parent of src/ when plugin.xml lives in src/, otherwise the dir containing plugin.xml.',
         ),
       force: z
         .boolean()
@@ -195,6 +195,7 @@ export function registerPackageTools(
       let resolvedOutputPath = outputPath;
       if (!resolvedOutputPath) {
         const pluginData = readPluginXml(ws.pluginXmlPath);
+        // Priority: explicit outputPath arg > PS_DIST_PATH env var > {repoRoot}/dist.
         resolvedOutputPath = defaultPackagePath(ws.artifactsRoot, pluginData.version).zipPath;
       }
 
