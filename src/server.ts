@@ -62,7 +62,7 @@ export async function createServer(): Promise<McpServer> {
   // --- Create MCP server ---
   const server = new McpServer({
     name: 'ps-mcp',
-    version: '0.1.0',
+    version: '0.1.1',
   });
 
   // getWorkspace is a function so tools re-detect on each call
