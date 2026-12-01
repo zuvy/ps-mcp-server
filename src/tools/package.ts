@@ -4,7 +4,7 @@ import path from 'path';
 import { loggedTool } from '../lib/logger.js';
 import { WorkspaceContext } from '../lib/workspace.js';
 import { readPluginXml, writePluginXml } from '../lib/plugin-xml.js';
-import { validateForPackage, buildPluginZip } from '../lib/packager.js';
+import { validateForPackage, buildPluginZip, defaultPackagePath } from '../lib/packager.js';
 import { readQueryXml, writeQueryXml } from '../lib/query-xml.js';
 import fs from 'fs';
 
@@ -152,7 +152,7 @@ export function registerPackageTools(
         .string()
         .optional()
         .describe(
-          'Where to write the ZIP. Defaults to ./dist/{pluginName}-v{version}.zip relative to the workspace artifacts root.',
+          'Where to write the ZIP. Defaults to {repoRoot}/dist/{repoName}-v{version}.zip, where repoRoot is the parent of src/ when plugin.xml lives in src/, otherwise the dir containing plugin.xml.',
         ),
       force: z
         .boolean()
@@ -195,13 +195,7 @@ export function registerPackageTools(
       let resolvedOutputPath = outputPath;
       if (!resolvedOutputPath) {
         const pluginData = readPluginXml(ws.pluginXmlPath);
-        const safeName = (pluginData.name || 'plugin').replace(/[^a-zA-Z0-9._-]/g, '_');
-        const safeVersion = (pluginData.version || '0.0.0').replace(/[^a-zA-Z0-9._-]/g, '_');
-        // For flat/env layouts dist/ lives inside artifactsRoot; for src-based/env-src it lives beside src/ at the project root.
-        const distDir = (ws.layout === 'flat' || ws.layout === 'env')
-          ? path.join(ws.artifactsRoot, 'dist')
-          : path.join(ws.artifactsRoot, '..', 'dist');
-        resolvedOutputPath = path.join(distDir, `${safeName}-v${safeVersion}.zip`);
+        resolvedOutputPath = defaultPackagePath(ws.artifactsRoot, pluginData.version).zipPath;
       }
 
       // Block if output already exists and force is not set

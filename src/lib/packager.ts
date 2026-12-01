@@ -79,6 +79,26 @@ export function validateForPackage(
   return { valid: errors.length === 0, errors, warnings };
 }
 
+// ---- Default output path ---------------------------------------------------
+
+/**
+ * Default ZIP location: {projectRoot}/dist/{repoName}-v{version}.zip.
+ * If plugin.xml lives in a `src/` dir, the project (repo) root is its parent;
+ * otherwise plugin.xml sits at the project root.
+ */
+export function defaultPackagePath(
+  artifactsRoot: string,
+  version: string,
+): { distDir: string; zipPath: string } {
+  const projectRoot = path.basename(artifactsRoot) === 'src'
+    ? path.dirname(artifactsRoot)
+    : artifactsRoot;
+  const safeName = path.basename(projectRoot).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeVersion = (version || '0.0.0').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const distDir = path.join(projectRoot, 'dist');
+  return { distDir, zipPath: path.join(distDir, `${safeName}-v${safeVersion}.zip`) };
+}
+
 // ---- ZIP builder -----------------------------------------------------------
 
 export interface PackageResult {
@@ -129,11 +149,13 @@ export async function buildPluginZip(
 
     archive.pipe(output);
 
-    // Build an allowlist of glob patterns covering only the known PS plugin
-    // artifact dirs that actually exist, plus plugin.xml at the root.
+    // Build an allowlist of glob patterns covering only the PS plugin package
+    // dirs (see .claude/plugin_docs.md) that actually exist, plus plugin.xml.
     // Using glob (same as original) preserves the zip entry format that the
     // PS installer expects — archive.directory() produces different metadata.
     const knownArtifactDirs = [
+      'MessageKeys',
+      'pagecataloging',
       'queries_root',
       'permissions_root',
       'user_schema_root',
