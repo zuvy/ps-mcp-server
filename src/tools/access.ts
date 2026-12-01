@@ -4,7 +4,7 @@ import fs from 'fs';
 import { loggedTool } from '../lib/logger.js';
 import { WorkspaceContext } from '../lib/workspace.js';
 import { DataDictionary } from '../lib/data-dictionary.js';
-import { readPluginXml, writePluginXml, AccessField } from '../lib/plugin-xml.js';
+import { readPluginXml, editAccessFields, AccessField } from '../lib/plugin-xml.js';
 import { collectQueryFieldRefs, diffAccessRequest } from '../lib/access-sync.js';
 
 // ---- Helpers ---------------------------------------------------------------
@@ -28,7 +28,7 @@ function registerSyncAccessRequest(
 ): void {
   loggedTool(server,
     'sync_access_request',
-    'Scan all named query XML files in queries_root for TABLE.FIELD column references (both column patterns and <!-- access: TABLE.FIELD --> comments) and rebuild the access_request block in plugin.xml. Ports sync_plugin_access_request.rb. U_* custom tables are skipped automatically.',
+    'Scan all named query XML files in queries_root for TABLE.FIELD column references (both column patterns and <!-- access: TABLE.FIELD --> comments) and update the access_request block in plugin.xml: fields no query uses are removed and new ones added as ViewOnly; existing fields, and the rest of the file, are left unchanged. Ports sync_plugin_access_request.rb. U_* custom tables are skipped automatically.',
     {
       dryRun: z
         .boolean()
@@ -75,13 +75,11 @@ function registerSyncAccessRequest(
       }
 
       if (!dryRun) {
-        // Replace the entire access_request with the freshly collected refs
-        pluginData.accessRequest = incomingRefs.map((r) => ({
-          table: r.table,
-          field: r.field,
-          access: 'ViewOnly' as const,
-        }));
-        writePluginXml(pluginXmlPath, pluginData);
+        // Remove fields no query uses and add new ones; fields that stay are left untouched
+        editAccessFields(pluginXmlPath, {
+          remove: diff.removed,
+          add: diff.added.map((r) => ({ table: r.table, field: r.field, access: 'ViewOnly' })),
+        });
       }
 
       return {
@@ -124,7 +122,7 @@ function registerAddAccessField(
 ): void {
   loggedTool(server,
     'add_access_field',
-    'Add a single TABLE.FIELD entry to the access_request block in plugin.xml. Validates against the data dictionary. Use sync_access_request to rebuild the full block from named queries.',
+    'Add a single TABLE.FIELD entry to the access_request block in plugin.xml, in sorted position, changing nothing else in the file. Validates against the data dictionary. Use sync_access_request to rebuild the full block from named queries.',
     {
       table: z.string().describe('Table name (e.g. "STUDENTS")'),
       field: z.string().describe('Field name (e.g. "DCID")'),
@@ -190,15 +188,7 @@ function registerAddAccessField(
         access,
       };
 
-      pluginData.accessRequest = [
-        ...pluginData.accessRequest,
-        newField,
-      ].sort((a, b) => {
-        if (a.table !== b.table) return a.table.localeCompare(b.table);
-        return a.field.localeCompare(b.field);
-      });
-
-      writePluginXml(pluginXmlPath, pluginData);
+      editAccessFields(pluginXmlPath, { add: [newField] });
 
       return {
         content: [

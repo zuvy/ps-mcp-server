@@ -15,6 +15,7 @@ import { registerPluginResources } from './resources/plugin.js';
 import { registerLessonResources } from './resources/lessons.js';
 import { registerPluginTools } from './tools/plugin.js';
 import { registerPackageTools } from './tools/package.js';
+import { registerReleaseTools } from './tools/release.js';
 import { registerSchemaTools } from './tools/schema.js';
 import { registerQueryTools } from './tools/queries.js';
 import { registerAccessTools } from './tools/access.js';
@@ -62,7 +63,7 @@ export async function createServer(): Promise<McpServer> {
   // --- Create MCP server ---
   const server = new McpServer({
     name: 'ps-mcp',
-    version: '0.1.1',
+    version: '0.2.0',
   });
 
   // getWorkspace is a function so tools re-detect on each call
@@ -78,6 +79,7 @@ export async function createServer(): Promise<McpServer> {
   // --- Register tools ---
   registerPluginTools(server, dict, getWorkspace);
   registerPackageTools(server, getWorkspace);
+  registerReleaseTools(server, getWorkspace);
   registerSchemaTools(server, dict, getWorkspace);
   registerQueryTools(server, dict, getWorkspace);
   registerAccessTools(server, dict, getWorkspace);

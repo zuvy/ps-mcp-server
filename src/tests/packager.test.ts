@@ -3,7 +3,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { defaultPackagePath, buildPluginZip } from '../lib/packager.js';
+import { defaultPackagePath, buildPluginZip, validateForPackage } from '../lib/packager.js';
+import { writePlugin, queryFile } from './plugin-fixture.js';
 
 function makeRepo(name: string, withSrc: boolean): string {
   const repo = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-')), name);
@@ -75,4 +76,41 @@ describe('buildPluginZip', () => {
       ]);
     });
   }
+});
+
+describe('validateForPackage', () => {
+  function check(opts: Parameters<typeof writePlugin>[1]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'val-'));
+    writePlugin(root, opts);
+    return validateForPackage(path.join(root, 'plugin.xml'), path.join(root, 'queries_root'));
+  }
+
+  it('passes a valid plugin', () => {
+    expect(check({}).errors).toEqual([]);
+  });
+
+  it('reports a malformed query file once, under its own name', () => {
+    const { errors } = check({
+      queries: {
+        'good.named_queries.xml': queryFile('a'),
+        'bad.named_queries.xml': '<queries><query name="b"><sql>x</sql></queries>',
+      },
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/^bad\.named_queries\.xml: parse error/);
+  });
+
+  it('reports duplicate query names across files', () => {
+    const { errors } = check({
+      queries: { 'a.named_queries.xml': queryFile('dup'), 'b.named_queries.xml': queryFile('dup') },
+    });
+    expect(errors).toEqual(['Duplicate query name "dup" appears 2 times']);
+  });
+
+  it('rejects a malformed plugin.xml', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'val-'));
+    writePlugin(root);
+    fs.writeFileSync(path.join(root, 'plugin.xml'), '<plugin name="x">');
+    expect(validateForPackage(path.join(root, 'plugin.xml'), undefined).errors[0]).toMatch(/parse error/);
+  });
 });

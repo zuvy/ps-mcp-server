@@ -4,8 +4,8 @@
 import { McpServer as McpServer4 } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { fileURLToPath } from "url";
-import path14 from "path";
-import fs19 from "fs";
+import path17 from "path";
+import fs22 from "fs";
 
 // src/lib/logger.ts
 function log(level, message) {
@@ -813,6 +813,106 @@ function buildPluginXml(data) {
 function writePluginXml(filePath, data) {
   fs5.writeFileSync(filePath, buildPluginXml(data), "utf-8");
 }
+function startTagRe(name, flags = "") {
+  return new RegExp(`<${name}(?=[\\s>/])(?:[^>"']|"[^"]*"|'[^']*')*>`, flags);
+}
+function escapeAttr(value, quote) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(new RegExp(quote, "g"), quote === '"' ? "&quot;" : "&apos;");
+}
+function tagAttr(tag, attr) {
+  const m = tag.match(new RegExp(`\\s${attr}\\s*=\\s*(["'])([^"']*)\\1`));
+  return m?.[2];
+}
+function replaceTagAttr(tag, attr, value) {
+  const re = new RegExp(`(\\s${attr}\\s*=\\s*)(["'])[^"']*\\2`);
+  if (!re.test(tag)) return null;
+  return tag.replace(re, (_m, pre, q) => `${pre}${q}${escapeAttr(value, q)}${q}`);
+}
+function setPluginAttribute(filePath, attr, value) {
+  const xml = fs5.readFileSync(filePath, "utf-8");
+  const tag = xml.match(startTagRe("plugin"));
+  if (!tag || tag.index === void 0) throw new Error(`No <plugin> element found in ${filePath}`);
+  const newTag = replaceTagAttr(tag[0], attr, value);
+  if (newTag === null) throw new Error(`<plugin> has no ${attr} attribute in ${filePath}`);
+  fs5.writeFileSync(filePath, xml.slice(0, tag.index) + newTag + xml.slice(tag.index + tag[0].length), "utf-8");
+}
+function setPluginVersion(filePath, version) {
+  setPluginAttribute(filePath, "version", version);
+}
+var fieldKey = (table, field) => `${table.toUpperCase()}.${field.toUpperCase()}`;
+function lineStart(xml, pos) {
+  return xml.lastIndexOf("\n", pos - 1) + 1;
+}
+function indentAt(xml, pos) {
+  return xml.slice(lineStart(xml, pos), pos).match(/^[ \t]*/)[0];
+}
+function editAccessFields(filePath, change) {
+  const xml = fs5.readFileSync(filePath, "utf-8");
+  const eol = xml.includes("\r\n") ? "\r\n" : "\n";
+  const removeKeys = new Set((change.remove ?? []).map((f) => fieldKey(f.table, f.field)));
+  const add = [...change.add ?? []].sort((a, b) => fieldKey(a.table, a.field).localeCompare(fieldKey(b.table, b.field)));
+  if (removeKeys.size === 0 && add.length === 0) return;
+  const fieldText = (f) => `<field table="${escapeAttr(f.table, '"')}" field="${escapeAttr(f.field, '"')}" access="${escapeAttr(f.access, '"')}"/>`;
+  const open = xml.match(startTagRe("access_request"));
+  if (!open || open.index === void 0) {
+    if (add.length === 0) return;
+    const pub = xml.match(startTagRe("publisher")) ?? xml.match(/<\/plugin>/);
+    if (!pub || pub.index === void 0) throw new Error(`No <publisher> or </plugin> found in ${filePath}`);
+    const indent = indentAt(xml, pub.index);
+    const unit = indent || "  ";
+    const block = `<access_request>${eol}` + add.map((f) => `${indent}${unit}${fieldText(f)}${eol}`).join("") + `${indent}</access_request>${eol}${indent}`;
+    fs5.writeFileSync(filePath, xml.slice(0, pub.index) + block + xml.slice(pub.index), "utf-8");
+    return;
+  }
+  const parentIndent = indentAt(xml, open.index);
+  const childIndentDefault = parentIndent + (parentIndent || "  ");
+  if (open[0].endsWith("/>")) {
+    if (add.length === 0) return;
+    const opened = open[0].replace(/\s*\/>$/, ">");
+    const block = `${opened}${eol}` + add.map((f) => `${childIndentDefault}${fieldText(f)}${eol}`).join("") + `${parentIndent}</access_request>`;
+    fs5.writeFileSync(filePath, xml.slice(0, open.index) + block + xml.slice(open.index + open[0].length), "utf-8");
+    return;
+  }
+  const innerStart = open.index + open[0].length;
+  const closeIdx = xml.indexOf("</access_request>", innerStart);
+  if (closeIdx < 0) throw new Error(`<access_request> is not closed in ${filePath}`);
+  let inner = xml.slice(innerStart, closeIdx);
+  const fieldRe = /<field(?=[\s>/])(?:[^>"']|"[^"]*"|'[^']*')*?(?:\/>|>\s*<\/field>)/g;
+  const fields = () => [...inner.matchAll(fieldRe)].map((m) => ({
+    start: m.index,
+    end: m.index + m[0].length,
+    key: fieldKey(tagAttr(m[0], "table") ?? "", tagAttr(m[0], "field") ?? "")
+  }));
+  for (const f of fields().reverse()) {
+    if (!removeKeys.has(f.key)) continue;
+    const ls = lineStart(inner, f.start);
+    const nl = inner.indexOf("\n", f.end);
+    const le = nl < 0 ? inner.length : nl + 1;
+    const aloneOnLine = /^[ \t]*$/.test(inner.slice(ls, f.start)) && /^[ \t\r]*$/.test(inner.slice(f.end, nl < 0 ? inner.length : nl));
+    inner = aloneOnLine && nl >= 0 ? inner.slice(0, ls) + inner.slice(le) : inner.slice(0, f.start) + inner.slice(f.end);
+  }
+  const existing = fields();
+  const childIndent = existing.length ? indentAt(inner, existing[0].start) : childIndentDefault;
+  for (const f of add) {
+    const key = fieldKey(f.table, f.field);
+    const current = fields();
+    if (current.some((c) => c.key === key)) continue;
+    const next = current.find((c) => c.key.localeCompare(key) > 0);
+    if (next) {
+      const ls = lineStart(inner, next.start);
+      inner = inner.slice(0, ls) + `${childIndent}${fieldText(f)}${eol}` + inner.slice(ls);
+    } else if (current.length) {
+      const last = current[current.length - 1];
+      inner = inner.slice(0, last.end) + `${eol}${childIndent}${fieldText(f)}` + inner.slice(last.end);
+    } else if (inner.includes("\n")) {
+      const ls = lineStart(inner, inner.length);
+      inner = inner.slice(0, ls) + `${childIndent}${fieldText(f)}${eol}` + inner.slice(ls);
+    } else {
+      inner = `${eol}${childIndent}${fieldText(f)}${eol}${parentIndent}`;
+    }
+  }
+  fs5.writeFileSync(filePath, xml.slice(0, innerStart) + inner + xml.slice(closeIdx), "utf-8");
+}
 
 // src/lib/query-xml.ts
 import { XMLParser as XMLParser2 } from "fast-xml-parser";
@@ -970,6 +1070,19 @@ function extractSqlParams(sql) {
     params.add(m[1].toLowerCase());
   }
   return Array.from(params);
+}
+function renameQueryNamespace(filePath, oldNamespace, newNamespace) {
+  const xml = fs6.readFileSync(filePath, "utf-8");
+  const renames = [];
+  const out = xml.replace(startTagRe("query", "g"), (tag) => {
+    const name = tagAttr(tag, "name");
+    if (!name || !name.startsWith(`${oldNamespace}.`)) return tag;
+    const renamed = newNamespace + name.slice(oldNamespace.length);
+    renames.push({ old: name, new: renamed });
+    return replaceTagAttr(tag, "name", renamed);
+  });
+  if (renames.length) fs6.writeFileSync(filePath, out, "utf-8");
+  return renames;
 }
 
 // src/lib/schema-xml.ts
@@ -1402,18 +1515,84 @@ function registerLessonResources(server, lessonsDir) {
 
 // src/tools/plugin.ts
 import { z } from "zod";
-import fs11 from "fs";
-import path8 from "path";
+import fs12 from "fs";
+import path9 from "path";
 
 // src/lib/packager.ts
 import archiver from "archiver";
+import fs11 from "fs";
+import path8 from "path";
+import { XMLValidator } from "fast-xml-parser";
+
+// src/lib/git.ts
+import { execFileSync } from "child_process";
 import fs10 from "fs";
 import path7 from "path";
+var execRunner = (cmd, args, cwd) => {
+  try {
+    return execFileSync(cmd, args, {
+      cwd,
+      encoding: "utf-8",
+      timeout: 6e4,
+      stdio: ["ignore", "pipe", "pipe"]
+    }).trimEnd();
+  } catch (err4) {
+    const e = err4;
+    const detail = (e.stderr ?? "").toString().trim() || e.message;
+    throw new Error(`${cmd} ${args.join(" ")} failed: ${detail}`);
+  }
+};
+function repoRoot(dir, run = execRunner) {
+  return path7.resolve(run("git", ["rev-parse", "--show-toplevel"], dir));
+}
+function repoName(projectRoot, run = execRunner) {
+  try {
+    if (fs10.realpathSync(repoRoot(projectRoot, run)) !== fs10.realpathSync(projectRoot)) {
+      return path7.basename(projectRoot);
+    }
+    const url = run("git", ["remote", "get-url", "origin"], projectRoot);
+    const name = url.replace(/\/+$/, "").split(/[/:]/).pop()?.replace(/\.git$/, "");
+    if (name) return name;
+  } catch {
+  }
+  return path7.basename(projectRoot);
+}
+function otherRepoError(pluginRepoRoot, openDir, run = execRunner) {
+  let openRoot;
+  try {
+    openRoot = repoRoot(openDir, run);
+  } catch {
+    return null;
+  }
+  if (fs10.realpathSync(openRoot) === fs10.realpathSync(pluginRepoRoot)) return null;
+  const pinned = process.env["PS_PLUGIN_ROOT"];
+  return `The open repo is ${openRoot}, but the plugin workspace is in ${pluginRepoRoot}` + (pinned ? ` (from PS_PLUGIN_ROOT=${pinned})` : "") + ". Remove PS_PLUGIN_ROOT from this repo's .mcp.json and .env.local, then reconnect ps-mcp (/mcp).";
+}
+
+// src/lib/packager.ts
+var knownArtifactDirs = [
+  "MessageKeys",
+  "pagecataloging",
+  "queries_root",
+  "permissions_root",
+  "user_schema_root",
+  "web_root",
+  "WEB_ROOT"
+];
+function xmlError(xml) {
+  const r = XMLValidator.validate(xml);
+  return r === true ? null : `${r.err.msg} (line ${r.err.line})`;
+}
 function validateForPackage(pluginXmlPath, queriesDir) {
   const errors = [];
   const warnings = [];
-  if (!fs10.existsSync(pluginXmlPath)) {
+  if (!fs11.existsSync(pluginXmlPath)) {
     errors.push(`plugin.xml not found at ${pluginXmlPath}`);
+    return { valid: false, errors, warnings };
+  }
+  const pluginXmlError = xmlError(fs11.readFileSync(pluginXmlPath, "utf-8"));
+  if (pluginXmlError) {
+    errors.push(`plugin.xml parse error: ${pluginXmlError}`);
     return { valid: false, errors, warnings };
   }
   let data;
@@ -1423,7 +1602,7 @@ function validateForPackage(pluginXmlPath, queriesDir) {
     errors.push(`plugin.xml parse error: ${err4}`);
     return { valid: false, errors, warnings };
   }
-  const rawXml = fs10.readFileSync(pluginXmlPath, "utf-8");
+  const rawXml = fs11.readFileSync(pluginXmlPath, "utf-8");
   if (!rawXml.includes("http://plugin.powerschool.pearson.com")) {
     errors.push('plugin.xml namespace must be "http://plugin.powerschool.pearson.com"');
   }
@@ -1432,44 +1611,39 @@ function validateForPackage(pluginXmlPath, queriesDir) {
   if (!data.name) errors.push("<plugin name> attribute is missing");
   else if (data.name.length > 40) errors.push(`Plugin name is ${data.name.length} chars (max 40)`);
   if (!data.version) errors.push("<plugin version> attribute is missing");
-  if (queriesDir && fs10.existsSync(queriesDir)) {
-    const xmlFiles = fs10.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
+  if (queriesDir && fs11.existsSync(queriesDir)) {
+    const xmlFiles = fs11.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
+    const nameCounts = /* @__PURE__ */ new Map();
     for (const f of xmlFiles) {
-      try {
-        readQueryDir(queriesDir);
-      } catch (err4) {
-        errors.push(`${f}: parse error \u2014 ${err4}`);
+      const filePath = path8.join(queriesDir, f);
+      const parseError = xmlError(fs11.readFileSync(filePath, "utf-8"));
+      if (parseError) {
+        errors.push(`${f}: parse error \u2014 ${parseError}`);
+        continue;
+      }
+      for (const q of readQueryXml(filePath).queries) {
+        nameCounts.set(q.name, (nameCounts.get(q.name) ?? 0) + 1);
       }
     }
-    try {
-      const allFiles = readQueryDir(queriesDir);
-      const nameCounts = /* @__PURE__ */ new Map();
-      for (const qf of allFiles) {
-        for (const q of qf.queries) {
-          nameCounts.set(q.name, (nameCounts.get(q.name) ?? 0) + 1);
-        }
+    for (const [name, count] of nameCounts) {
+      if (count > 1) {
+        errors.push(`Duplicate query name "${name}" appears ${count} times`);
       }
-      for (const [name, count] of nameCounts) {
-        if (count > 1) {
-          errors.push(`Duplicate query name "${name}" across ${count} files`);
-        }
-      }
-    } catch {
     }
   }
   return { valid: errors.length === 0, errors, warnings };
 }
 function defaultPackagePath(artifactsRoot, version) {
-  const projectRoot = path7.basename(artifactsRoot) === "src" ? path7.dirname(artifactsRoot) : artifactsRoot;
-  const safeName = path7.basename(projectRoot).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const projectRoot = path8.basename(artifactsRoot) === "src" ? path8.dirname(artifactsRoot) : artifactsRoot;
+  const safeName = repoName(projectRoot).replace(/[^a-zA-Z0-9._-]/g, "_");
   const safeVersion = (version || "0.0.0").replace(/[^a-zA-Z0-9._-]/g, "_");
-  const distDir = process.env["PS_DIST_PATH"] ? path7.resolve(process.env["PS_DIST_PATH"]) : path7.join(projectRoot, "dist");
-  return { distDir, zipPath: path7.join(distDir, `${safeName}-v${safeVersion}.zip`) };
+  const distDir = process.env["PS_DIST_PATH"] ? path8.resolve(process.env["PS_DIST_PATH"]) : path8.join(projectRoot, "dist");
+  return { distDir, zipPath: path8.join(distDir, `${safeName}-v${safeVersion}.zip`) };
 }
 async function buildPluginZip(artifactsRoot, outputPath) {
-  fs10.mkdirSync(path7.dirname(outputPath), { recursive: true });
+  fs11.mkdirSync(path8.dirname(outputPath), { recursive: true });
   return new Promise((resolve, reject) => {
-    const output = fs10.createWriteStream(outputPath);
+    const output = fs11.createWriteStream(outputPath);
     const archive = archiver("zip", { zlib: { level: 9 } });
     let fileCount = 0;
     const archiverWarnings = [];
@@ -1484,7 +1658,7 @@ async function buildPluginZip(artifactsRoot, outputPath) {
     });
     output.on("error", reject);
     output.on("close", () => {
-      const stats = fs10.statSync(outputPath);
+      const stats = fs11.statSync(outputPath);
       resolve({
         outputPath,
         sizeBytes: stats.size,
@@ -1492,18 +1666,9 @@ async function buildPluginZip(artifactsRoot, outputPath) {
       });
     });
     archive.pipe(output);
-    const knownArtifactDirs = [
-      "MessageKeys",
-      "pagecataloging",
-      "queries_root",
-      "permissions_root",
-      "user_schema_root",
-      "web_root",
-      "WEB_ROOT"
-    ];
     const includePatterns = ["plugin.xml"];
     for (const dir of knownArtifactDirs) {
-      if (fs10.existsSync(path7.join(artifactsRoot, dir))) {
+      if (fs11.existsSync(path8.join(artifactsRoot, dir))) {
         includePatterns.push(`${dir}/**/*`);
       }
     }
@@ -1542,7 +1707,7 @@ function registerGetPluginInfo(server, getWorkspace) {
     async () => {
       const ws = requireWorkspace(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (!fs11.existsSync(pluginXmlPath)) {
+      if (!fs12.existsSync(pluginXmlPath)) {
         return {
           content: [{ type: "text", text: JSON.stringify({ error: "plugin.xml not found", path: pluginXmlPath }) }],
           isError: true
@@ -1552,10 +1717,10 @@ function registerGetPluginInfo(server, getWorkspace) {
       const dirs = ws.dirs;
       const { distDir, zipPath: expectedZipPath } = defaultPackagePath(ws.artifactsRoot, data.version);
       let existingDistFiles = [];
-      if (fs11.existsSync(distDir)) {
-        existingDistFiles = fs11.readdirSync(distDir).filter((f) => f.endsWith(".zip")).map((f) => {
-          const fp = path8.join(distDir, f);
-          const stat = fs11.statSync(fp);
+      if (fs12.existsSync(distDir)) {
+        existingDistFiles = fs12.readdirSync(distDir).filter((f) => f.endsWith(".zip")).map((f) => {
+          const fp = path9.join(distDir, f);
+          const stat = fs12.statSync(fp);
           return { file: f, path: fp, sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString() };
         }).sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
       }
@@ -1595,7 +1760,7 @@ function registerGetPluginInfo(server, getWorkspace) {
         },
         packaging: {
           expectedOutputPath: expectedZipPath,
-          outputAlreadyExists: fs11.existsSync(expectedZipPath),
+          outputAlreadyExists: fs12.existsSync(expectedZipPath),
           distDir,
           existingDistFiles
         }
@@ -1635,7 +1800,7 @@ function registerScaffoldPlugin(server, getWorkspace) {
     async (params) => {
       const ws = requireWorkspace(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (fs11.existsSync(pluginXmlPath) && !params.force) {
+      if (fs12.existsSync(pluginXmlPath) && !params.force) {
         return {
           content: [
             {
@@ -1683,8 +1848,8 @@ function registerScaffoldPlugin(server, getWorkspace) {
         registration: params.registrationUrl !== void 0 ? { url: params.registrationUrl } : void 0,
         openid: hasOpenId ? { host: params.openIdHost, port: params.openIdPort, links: [] } : void 0
       };
-      const dir = path8.dirname(pluginXmlPath);
-      fs11.mkdirSync(dir, { recursive: true });
+      const dir = path9.dirname(pluginXmlPath);
+      fs12.mkdirSync(dir, { recursive: true });
       writePluginXml(pluginXmlPath, data);
       return {
         content: [
@@ -1715,7 +1880,7 @@ function registerValidatePluginXml(server, getWorkspace, dict) {
     async () => {
       const ws = requireWorkspace(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (!fs11.existsSync(pluginXmlPath)) {
+      if (!fs12.existsSync(pluginXmlPath)) {
         return {
           content: [
             {
@@ -1741,7 +1906,7 @@ function registerValidatePluginXml(server, getWorkspace, dict) {
         };
       }
       const issues = [];
-      const rawXml = fs11.readFileSync(pluginXmlPath, "utf-8");
+      const rawXml = fs12.readFileSync(pluginXmlPath, "utf-8");
       if (!rawXml.includes("http://plugin.powerschool.pearson.com")) {
         issues.push({
           severity: "error",
@@ -1886,8 +2051,8 @@ function registerPluginTools(server, dict, getWorkspace) {
 
 // src/tools/package.ts
 import { z as z2 } from "zod";
-import path9 from "path";
-import fs12 from "fs";
+import path10 from "path";
+import fs13 from "fs";
 function requireWorkspace2(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
@@ -1912,7 +2077,7 @@ function registerPackageTools(server, getWorkspace) {
   loggedTool(
     server,
     "bump_plugin_version",
-    "Update the version attribute in plugin.xml. Port of the release.rb script. Provide either an explicit version string or a bump direction (major/minor/patch).",
+    "Update the version attribute in plugin.xml, changing nothing else in the file. Port of the release.rb script. Provide either an explicit version string or a bump direction (major/minor/patch).",
     {
       version: z2.string().optional().describe('Explicit version string to set, e.g. "2.0.0". Mutually exclusive with bump.'),
       bump: z2.enum(["major", "minor", "patch"]).optional().describe("Increment major, minor, or patch component of the current semver version. Mutually exclusive with version.")
@@ -1942,7 +2107,7 @@ function registerPackageTools(server, getWorkspace) {
       }
       const ws = requireWorkspace2(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (!fs12.existsSync(pluginXmlPath)) {
+      if (!fs13.existsSync(pluginXmlPath)) {
         return {
           content: [
             {
@@ -1988,8 +2153,7 @@ function registerPackageTools(server, getWorkspace) {
           };
         }
       }
-      data.version = newVersion;
-      writePluginXml(pluginXmlPath, data);
+      setPluginVersion(pluginXmlPath, newVersion);
       return {
         content: [
           {
@@ -2046,8 +2210,8 @@ function registerPackageTools(server, getWorkspace) {
         const pluginData = readPluginXml(ws.pluginXmlPath);
         resolvedOutputPath = defaultPackagePath(ws.artifactsRoot, pluginData.version).zipPath;
       }
-      if (fs12.existsSync(resolvedOutputPath) && !force) {
-        const stat = fs12.statSync(resolvedOutputPath);
+      if (fs13.existsSync(resolvedOutputPath) && !force) {
+        const stat = fs13.statSync(resolvedOutputPath);
         return {
           content: [
             {
@@ -2100,7 +2264,7 @@ function registerPackageTools(server, getWorkspace) {
   loggedTool(
     server,
     "rename_plugin",
-    "Refactor plugin name and all query/permission namespaces (ports rename.rb). Updates the plugin.xml name attribute, replaces oldNamespace prefix in every <query name> value, renames .named_queries.xml and .permission_mappings.xml files that use the old namespace as a filename prefix.",
+    "Refactor plugin name and all query/permission namespaces (ports rename.rb). Updates the plugin.xml name attribute, replaces oldNamespace prefix in every <query name> value (editing only those attributes; the rest of each file is unchanged), renames .named_queries.xml and .permission_mappings.xml files that use the old namespace as a filename prefix.",
     {
       oldNamespace: z2.string().describe('Current namespace prefix used in query names and file names, e.g. "org.tulsaschools.data"'),
       newNamespace: z2.string().describe('Replacement namespace prefix, e.g. "com.acme.schools.data"'),
@@ -2113,7 +2277,7 @@ function registerPackageTools(server, getWorkspace) {
       const renamedFiles = [];
       const updatedQueryNames = [];
       if (newPluginName) {
-        if (!fs12.existsSync(ws.pluginXmlPath)) {
+        if (!fs13.existsSync(ws.pluginXmlPath)) {
           return {
             content: [
               {
@@ -2124,48 +2288,36 @@ function registerPackageTools(server, getWorkspace) {
             isError: true
           };
         }
-        const pluginData = readPluginXml(ws.pluginXmlPath);
-        pluginData.name = newPluginName;
-        writePluginXml(ws.pluginXmlPath, pluginData);
+        setPluginAttribute(ws.pluginXmlPath, "name", newPluginName);
       }
       const queriesDir = ws.dirs.queriesRoot;
-      if (queriesDir && fs12.existsSync(queriesDir)) {
-        const queryFiles = fs12.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
+      if (queriesDir && fs13.existsSync(queriesDir)) {
+        const queryFiles = fs13.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
         for (const fileName of queryFiles) {
-          const filePath = path9.join(queriesDir, fileName);
+          const filePath = path10.join(queriesDir, fileName);
           try {
-            const qf = readQueryXml(filePath);
-            let changed = false;
-            for (const q of qf.queries) {
-              if (q.name.startsWith(`${oldNamespace}.`)) {
-                const oldName = q.name;
-                q.name = newNamespace + q.name.slice(oldNamespace.length);
-                updatedQueryNames.push({ file: fileName, old: oldName, new: q.name });
-                changed = true;
-              }
-            }
-            if (changed) {
-              writeQueryXml(filePath, qf);
+            for (const r of renameQueryNamespace(filePath, oldNamespace, newNamespace)) {
+              updatedQueryNames.push({ file: fileName, ...r });
             }
           } catch {
           }
           if (fileName.startsWith(`${oldNamespace}.`)) {
             const newFileName = newNamespace + fileName.slice(oldNamespace.length);
-            const newFilePath = path9.join(queriesDir, newFileName);
-            fs12.renameSync(filePath, newFilePath);
+            const newFilePath = path10.join(queriesDir, newFileName);
+            fs13.renameSync(filePath, newFilePath);
             renamedFiles.push(`${fileName} \u2192 ${newFileName}`);
           }
         }
       }
       const permsDir = ws.dirs.permissionsRoot;
-      if (permsDir && fs12.existsSync(permsDir)) {
-        const permFiles = fs12.readdirSync(permsDir).filter((f) => f.endsWith(".permission_mappings.xml"));
+      if (permsDir && fs13.existsSync(permsDir)) {
+        const permFiles = fs13.readdirSync(permsDir).filter((f) => f.endsWith(".permission_mappings.xml"));
         for (const fileName of permFiles) {
           if (fileName.startsWith(`${oldNamespace}.`)) {
-            const filePath = path9.join(permsDir, fileName);
+            const filePath = path10.join(permsDir, fileName);
             const newFileName = newNamespace + fileName.slice(oldNamespace.length);
-            const newFilePath = path9.join(permsDir, newFileName);
-            fs12.renameSync(filePath, newFilePath);
+            const newFilePath = path10.join(permsDir, newFileName);
+            fs13.renameSync(filePath, newFilePath);
             renamedFiles.push(`${fileName} \u2192 ${newFileName}`);
           }
         }
@@ -2193,11 +2345,413 @@ function registerPackageTools(server, getWorkspace) {
   );
 }
 
-// src/tools/schema.ts
+// src/tools/release.ts
 import { z as z3 } from "zod";
-import fs13 from "fs";
-import path10 from "path";
+
+// src/lib/ci-template.ts
+import fs14 from "fs";
+import path11 from "path";
+var CHECK_SCRIPT = String.raw`import os, re, subprocess, sys
+import xml.etree.ElementTree as ET
+
+KNOWN_DIRS = ${JSON.stringify(knownArtifactDirs)}
+NS = "http://plugin.powerschool.pearson.com"
+errors = []
+
+def error(msg, f=None):
+    print("::error file=%s::%s" % (f, msg) if f else "::error::%s" % msg)
+    errors.append(msg)
+
+def local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+def child(el, name):
+    if el is None:
+        return None
+    return next((c for c in el if local(c.tag) == name), None)
+
+def parse(path):
+    try:
+        return ET.parse(path).getroot()
+    except ET.ParseError as e:
+        error("%s: parse error: %s" % (os.path.basename(path), e), path)
+        return None
+
+root = "src" if os.path.isfile("src/plugin.xml") else "." if os.path.isfile("plugin.xml") else None
+if root is None:
+    error("plugin.xml not found in src/ or the repo root")
+    sys.exit(1)
+
+# 1. plugin.xml
+plugin_xml = os.path.join(root, "plugin.xml")
+plugin = parse(plugin_xml)
+if plugin is None:
+    sys.exit(1)
+with open(plugin_xml, encoding="utf-8") as fh:
+    if NS not in fh.read():
+        error('plugin.xml namespace must be "%s"' % NS, plugin_xml)
+publisher = child(plugin, "publisher")
+if publisher is None or not publisher.get("name"):
+    error("<publisher name> is missing", plugin_xml)
+contact = child(publisher, "contact")
+if contact is None or not contact.get("email"):
+    error("<contact email> is missing", plugin_xml)
+name = plugin.get("name")
+if not name:
+    error("<plugin name> attribute is missing", plugin_xml)
+elif len(name) > 40:
+    error("Plugin name is %d chars (max 40)" % len(name), plugin_xml)
+version = plugin.get("version")
+if not version:
+    error("<plugin version> attribute is missing", plugin_xml)
+elif not re.match(r"^\d+\.\d+\.\d+$", version):
+    error('Version "%s" must be X.Y.Z' % version, plugin_xml)
+    version = None
+
+# 2. Named queries: well-formed, names unique
+queries_dir = os.path.join(root, "queries_root")
+counts = {}
+if os.path.isdir(queries_dir):
+    for f in sorted(os.listdir(queries_dir)):
+        if f.endswith(".named_queries.xml"):
+            el = parse(os.path.join(queries_dir, f))
+            for q in [] if el is None else el.iter():
+                if local(q.tag) == "query":
+                    counts[q.get("name", "")] = counts.get(q.get("name", ""), 0) + 1
+for qname, n in sorted(counts.items()):
+    if n > 1:
+        error('Duplicate query name "%s" appears %d times' % (qname, n))
+
+# 3. Every other .xml in the package dirs is well-formed
+for d in KNOWN_DIRS:
+    for dirpath, _, files in os.walk(os.path.join(root, d)):
+        for f in sorted(files):
+            if f.endswith(".xml") and not (dirpath == queries_dir and f.endswith(".named_queries.xml")):
+                parse(os.path.join(dirpath, f))
+
+# 4. Version vs release tags (pull requests only)
+if version and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+    tags = subprocess.run(["git", "tag", "-l", "v*"], capture_output=True, text=True).stdout.split()
+    released = [tuple(map(int, t[1:].split("."))) for t in tags if re.match(r"^v\d+\.\d+\.\d+$", t)]
+    current = tuple(map(int, version.split(".")))
+    if released and current < max(released):
+        error("Version %s is lower than the latest release v%s; PowerSchool won't install it over the newer one."
+              % (version, ".".join(map(str, max(released)))), plugin_xml)
+    elif current in released:
+        print("::notice::Version %s is already released; bump it in this PR if it should be released." % version)
+
+if errors:
+    sys.exit(1)
+print("Plugin checks passed.")
+`;
+function renderCiWorkflow(runsOn) {
+  const script = CHECK_SCRIPT.trimEnd().split("\n").map((l) => l ? "          " + l : "").join("\n");
+  return `# Written by ps-mcp scaffold_ci_workflow. Checks only; releases use ps-mcp release_plugin.
+name: CI
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+jobs:
+  check:
+    # Pushes run only on the repo's default branch.
+    if: github.event_name != 'push' || github.ref_name == github.event.repository.default_branch
+    runs-on: ${JSON.stringify(runsOn)}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Check plugin
+        run: |
+          python3 - <<'PY'
+${script}
+          PY
+`;
+}
+function scaffoldCiWorkflow(repoRoot2, runsOn, force, run = execRunner) {
+  const rel = ".github/workflows/ci.yml";
+  const target = path11.join(repoRoot2, rel);
+  if (fs14.existsSync(target) && !force) {
+    throw new Error(`${target} already exists. Pass force: true to overwrite it.`);
+  }
+  fs14.mkdirSync(path11.dirname(target), { recursive: true });
+  fs14.writeFileSync(target, renderCiWorkflow(runsOn));
+  const warnings = [];
+  try {
+    const rule = run("git", ["check-ignore", "-v", rel], repoRoot2);
+    warnings.push(`${rel} is git-ignored (${rule}). Add "!.github/" to this repo's .gitignore so it can be committed.`);
+  } catch {
+  }
+  for (const old of [".github/workflows/release.yml", "scripts/github_release.py"]) {
+    if (fs14.existsSync(path11.join(repoRoot2, old))) {
+      warnings.push(`${old} isn't needed with release_plugin and can be removed.`);
+    }
+  }
+  return { path: target, warnings };
+}
+
+// src/lib/release.ts
+import fs15 from "fs";
+import path12 from "path";
+var SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
+function semverTuple(v) {
+  const m = v.match(SEMVER);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+function tryRun(run, cmd, args, cwd) {
+  try {
+    return { out: run(cmd, args, cwd) };
+  } catch (e) {
+    return { err: e instanceof Error ? e.message : String(e) };
+  }
+}
+function isPackagePath(relFile, relArtifacts) {
+  const prefix = relArtifacts ? relArtifacts + "/" : "";
+  if (!relFile.startsWith(prefix)) return false;
+  const inner = relFile.slice(prefix.length);
+  return inner === "plugin.xml" || knownArtifactDirs.some((d) => inner === d || inner.startsWith(d + "/"));
+}
+function planRelease(ws, openDir, run = execRunner) {
+  const checks = [];
+  const plan = { ready: false, checks };
+  const ok4 = (check, detail) => checks.push({ check, status: "ok", ...detail ? { detail } : {} });
+  const fail = (check, detail) => checks.push({ check, status: "error", detail });
+  const warn = (check, detail) => checks.push({ check, status: "warning", detail });
+  const finish = () => {
+    plan.ready = checks.every((c) => c.status !== "error");
+    return plan;
+  };
+  ok4("workspace", ws.pluginXmlPath);
+  let root;
+  try {
+    root = repoRoot(ws.artifactsRoot, run);
+  } catch (e) {
+    fail("repo root", `Not a git repo: ${e instanceof Error ? e.message : e}`);
+    return finish();
+  }
+  plan.repoRoot = root;
+  const projectRoot = path12.basename(ws.artifactsRoot) === "src" ? path12.dirname(ws.artifactsRoot) : ws.artifactsRoot;
+  if (fs15.realpathSync(projectRoot) !== fs15.realpathSync(root)) {
+    fail("repo root", `Workspace ${ws.artifactsRoot} is not at the root of git repo ${root} (or its src/). Check PS_PLUGIN_ROOT.`);
+    return finish();
+  }
+  ok4("repo root", root);
+  const otherRepo = otherRepoError(root, openDir, run);
+  if (otherRepo) {
+    fail("open repo", otherRepo);
+    return finish();
+  }
+  ok4("open repo");
+  const relArtifacts = path12.relative(fs15.realpathSync(root), fs15.realpathSync(ws.artifactsRoot)).split(path12.sep).join("/");
+  const auth = tryRun(run, "gh", ["auth", "status"], root);
+  if (auth.err) fail("gh auth", `gh is not installed or not logged in: ${auth.err}`);
+  else ok4("gh auth");
+  const view = tryRun(run, "gh", ["repo", "view", "--json", "nameWithOwner,defaultBranchRef,url"], root);
+  if (view.out) {
+    const info = JSON.parse(view.out);
+    plan.nameWithOwner = info.nameWithOwner;
+    plan.url = info.url;
+    plan.defaultBranch = info.defaultBranchRef?.name;
+    ok4("github repo", `${info.nameWithOwner} (default branch ${plan.defaultBranch})`);
+  } else {
+    fail("github repo", `gh repo view failed (is "origin" a GitHub remote you can access?): ${view.err}`);
+  }
+  const fetch = tryRun(run, "git", ["fetch", "origin", "--tags", "--prune"], root);
+  if (fetch.err) fail("fetch", `git fetch origin failed: ${fetch.err}`);
+  else ok4("fetch");
+  const head = tryRun(run, "git", ["rev-parse", "HEAD"], root).out;
+  plan.head = head;
+  if (plan.defaultBranch) {
+    const branch = tryRun(run, "git", ["rev-parse", "--abbrev-ref", "HEAD"], root).out;
+    if (branch === plan.defaultBranch) ok4("branch", branch);
+    else fail("branch", `On "${branch}", not the default branch "${plan.defaultBranch}".`);
+    const remoteHead = tryRun(run, "git", ["rev-parse", `origin/${plan.defaultBranch}`], root).out;
+    if (head && head === remoteHead) ok4("in sync with origin", head);
+    else fail("in sync with origin", `HEAD ${head} differs from origin/${plan.defaultBranch} ${remoteHead}. Pull or push first.`);
+  }
+  const status = tryRun(run, "git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], root);
+  if (status.err) {
+    fail("clean package files", status.err);
+  } else {
+    const entries = (status.out ?? "").split("\0").filter(Boolean);
+    const dirty = [];
+    const other = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const file = e.slice(3);
+      if (e[0] === "R" || e[0] === "C") i++;
+      (isPackagePath(file, relArtifacts) ? dirty : other).push(e.slice(0, 2).trim() + " " + file);
+    }
+    if (dirty.length) fail("clean package files", `Uncommitted or untracked plugin files: ${dirty.join(", ")}`);
+    else ok4("clean package files");
+    if (other.length) warn("other changes", `Not in the plugin package, ignored by the release: ${other.join(", ")}`);
+  }
+  const validation = validateForPackage(ws.pluginXmlPath, ws.dirs.queriesRoot);
+  if (validation.valid) ok4("plugin.xml valid");
+  else fail("plugin.xml valid", validation.errors.join("; "));
+  let version;
+  try {
+    version = readPluginXml(ws.pluginXmlPath).version;
+  } catch {
+  }
+  const current = version ? semverTuple(version) : null;
+  if (!current) {
+    fail("version", `Version "${version ?? ""}" must be X.Y.Z. Set it in a PR with bump_plugin_version.`);
+    return finish();
+  }
+  ok4("version", version);
+  const tag = `v${version}`;
+  plan.version = version;
+  plan.tag = tag;
+  plan.zipPath = defaultPackagePath(ws.artifactsRoot, version).zipPath;
+  const localTag = tryRun(run, "git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}^{commit}`], root).out;
+  const lsRemote = tryRun(run, "git", ["ls-remote", "--tags", "origin", `refs/tags/${tag}`, `refs/tags/${tag}^{}`], root);
+  const remoteLines = (lsRemote.out ?? "").split("\n").filter(Boolean).map((l) => l.split("	"));
+  const remoteTag = (remoteLines.find((l) => l[1].endsWith("^{}")) ?? remoteLines[0])?.[0];
+  if (lsRemote.err) {
+    fail("tag", `git ls-remote origin failed: ${lsRemote.err}`);
+  } else if (remoteTag) {
+    if (remoteTag === head) {
+      plan.tagState = "remote";
+      ok4("tag", `${tag} is already on GitHub at HEAD; the release will be created for it (resuming).`);
+    } else {
+      fail("tag", `${tag} already exists on GitHub at ${remoteTag}, not HEAD ${head}. Bump the version in a PR.`);
+    }
+  } else if (localTag) {
+    if (localTag === head) {
+      plan.tagState = "local";
+      ok4("tag", `${tag} exists locally at HEAD and will be pushed.`);
+    } else {
+      fail("tag", `Local tag ${tag} points at ${localTag}, not HEAD ${head}. Delete it (git tag -d ${tag}) or bump the version.`);
+    }
+  } else {
+    plan.tagState = "none";
+    ok4("tag", `${tag} will be created at HEAD.`);
+  }
+  const tags = (tryRun(run, "git", ["tag", "-l", "v*"], root).out ?? "").split("\n").map((t) => t.trim()).filter((t) => t !== tag && semverTuple(t.slice(1)) && t.startsWith("v"));
+  const latest = tags.sort((a, b) => compareSemver(semverTuple(b.slice(1)), semverTuple(a.slice(1))))[0] ?? null;
+  plan.latestTag = latest;
+  if (latest && compareSemver(current, semverTuple(latest.slice(1))) <= 0) {
+    fail("newer than releases", `${tag} is not newer than ${latest}. Bump the version in a PR.`);
+  } else {
+    ok4("newer than releases", latest ? `latest is ${latest}` : "no earlier releases");
+  }
+  const rel = tryRun(run, "gh", ["release", "view", tag, "--json", "url"], root);
+  if (rel.out) fail("no existing release", `A release for ${tag} already exists: ${rel.out}`);
+  else if (rel.err && /not found/i.test(rel.err)) ok4("no existing release");
+  else fail("no existing release", `gh release view failed: ${rel.err}`);
+  return finish();
+}
+async function executeRelease(ws, plan, run = execRunner) {
+  if (!plan.ready || !plan.repoRoot || !plan.tag || !plan.zipPath || !plan.head || !plan.tagState) {
+    throw new Error("Release plan is not ready; run a dry run and fix the errors first.");
+  }
+  const root = plan.repoRoot;
+  const { tag, zipPath, head } = plan;
+  const lockPath = path12.join(run("git", ["rev-parse", "--absolute-git-dir"], root), "ps-mcp-release.lock");
+  let lock;
+  try {
+    lock = fs15.openSync(lockPath, "wx");
+  } catch {
+    throw new Error(`Another release is running in this repo. If none is, a previous one crashed: delete ${lockPath}.`);
+  }
+  try {
+    fs15.rmSync(zipPath, { force: true });
+    const pkg = await buildPluginZip(ws.artifactsRoot, zipPath);
+    const entries = run("unzip", ["-Z1", zipPath], root).split("\n");
+    if (!entries.includes("plugin.xml")) throw new Error(`${zipPath} has no plugin.xml at its root.`);
+    if (!entries.some((e) => knownArtifactDirs.some((d) => e.startsWith(d + "/")))) {
+      throw new Error(`${zipPath} has no files under ${knownArtifactDirs.join(", ")}.`);
+    }
+    if (plan.tagState === "none") run("git", ["tag", "-a", tag, "-m", tag, head], root);
+    if (plan.tagState !== "remote") run("git", ["push", "origin", `refs/tags/${tag}`], root);
+    const out = run("gh", ["release", "create", tag, zipPath, "--title", tag, "--generate-notes", "--verify-tag"], root);
+    const releaseUrl = out.split("\n").filter(Boolean).pop() ?? "";
+    return { releaseUrl, tag, zipPath, sizeBytes: pkg.sizeBytes, fileCount: pkg.fileCount };
+  } finally {
+    fs15.closeSync(lock);
+    fs15.rmSync(lockPath, { force: true });
+  }
+}
+
+// src/tools/release.ts
 function requireWorkspace3(getWorkspace) {
+  const ws = getWorkspace();
+  if (!ws) {
+    throw new Error(
+      "No plugin workspace detected. Set PS_PLUGIN_ROOT to the plugin src directory, or open a folder containing plugin.xml."
+    );
+  }
+  return ws;
+}
+function json(value, isError = false) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
+    ...isError ? { isError: true } : {}
+  };
+}
+function registerReleaseTools(server, getWorkspace) {
+  loggedTool(
+    server,
+    "scaffold_ci_workflow",
+    "Write .github/workflows/ci.yml into the plugin repo root: a pull request check of plugin.xml, named queries, package XML and the version vs release tags (Python 3, standard library only). Refuses if the plugin workspace is in a different git repo than the one ps-mcp was started in. Writes this one file only. It never commits, and never changes .gitignore or deletes other workflows; it warns about those instead.",
+    {
+      runsOn: z3.string().default("self-hosted").describe("GitHub Actions runner label for runs-on (default: self-hosted)"),
+      force: z3.boolean().default(false).describe("Overwrite an existing ci.yml (default: false)")
+    },
+    async ({ runsOn, force }) => {
+      const ws = requireWorkspace3(getWorkspace);
+      try {
+        const root = repoRoot(ws.artifactsRoot);
+        const otherRepo = otherRepoError(root, process.cwd());
+        if (otherRepo) return json({ error: otherRepo }, true);
+        const result = scaffoldCiWorkflow(root, runsOn, force);
+        return json({ success: true, runsOn, ...result });
+      } catch (err4) {
+        return json({ error: err4 instanceof Error ? err4.message : String(err4) }, true);
+      }
+    }
+  );
+  loggedTool(
+    server,
+    "release_plugin",
+    "Release the workspace plugin: checks the repo is releasable, packages the zip, PUSHES A GIT TAG v<version> to origin and CREATES A GITHUB RELEASE with the zip attached (gh, generated notes). Refuses if the plugin workspace is in a different git repo than the one ps-mcp was started in (e.g. a stale PS_PLUGIN_ROOT). Dry run by default: only reports the checks and what it would do (it does run git fetch). Pass dryRun: false to release. It never commits and never bumps the version; set the version in a PR with bump_plugin_version first.",
+    {
+      dryRun: z3.boolean().default(true).describe("Only check and report (default: true). Pass false to push the tag and create the release.")
+    },
+    async ({ dryRun }) => {
+      const ws = requireWorkspace3(getWorkspace);
+      const plan = planRelease(ws, process.cwd());
+      if (dryRun) {
+        return json({
+          ...plan,
+          nextStep: plan.ready ? "Call release_plugin with dryRun: false" : "Fix the errors in checks, then run the dry run again."
+        });
+      }
+      if (!plan.ready) {
+        return json({ error: "Release refused: checks failed", ...plan }, true);
+      }
+      try {
+        const result = await executeRelease(ws, plan);
+        return json({ success: true, nameWithOwner: plan.nameWithOwner, ...result });
+      } catch (err4) {
+        return json({ error: `Release failed: ${err4 instanceof Error ? err4.message : err4}`, plan }, true);
+      }
+    }
+  );
+}
+
+// src/tools/schema.ts
+import { z as z4 } from "zod";
+import fs16 from "fs";
+import path13 from "path";
+function requireWorkspace4(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
     throw new Error(
@@ -2210,11 +2764,11 @@ function normalizeGroupName(name) {
   const upper = name.toUpperCase();
   return upper.startsWith("U_") ? upper : `U_${upper}`;
 }
-var FIELD_SCHEMA = z3.object({
-  name: z3.string().describe("Field name (will be stored as-is in XML)"),
-  type: z3.enum(["String", "Integer", "Double", "Boolean", "Date", "Clob"]).describe("PS field type"),
-  length: z3.number().int().positive().optional().describe("Required for String type \u2014 max character length"),
-  description: z3.string().optional().describe("Developer comment for this field")
+var FIELD_SCHEMA = z4.object({
+  name: z4.string().describe("Field name (will be stored as-is in XML)"),
+  type: z4.enum(["String", "Integer", "Double", "Boolean", "Date", "Clob"]).describe("PS field type"),
+  length: z4.number().int().positive().optional().describe("Required for String type \u2014 max character length"),
+  description: z4.string().optional().describe("Developer comment for this field")
 });
 function registerListCustomTables(server, dict) {
   loggedTool(
@@ -2222,7 +2776,7 @@ function registerListCustomTables(server, dict) {
     "list_custom_tables",
     "Query the data dictionary for all U_-prefixed custom tables known to PowerSchool. Results are informational \u2014 they reflect what is in the data dictionary, not necessarily what is installed on a specific PS instance.",
     {
-      filter: z3.string().optional().describe("Optional keyword to narrow results (case-insensitive match on table name or description)")
+      filter: z4.string().optional().describe("Optional keyword to narrow results (case-insensitive match on table name or description)")
     },
     async ({ filter }) => {
       const tables = dict.getCustomTables();
@@ -2254,9 +2808,9 @@ function registerListDbExtensions(server, getWorkspace) {
     "List all user schema extension definitions in the current workspace (user_schema_root/*.xml). Includes the PS HTML reference syntax for each extension.",
     {},
     async () => {
-      const ws = requireWorkspace3(getWorkspace);
+      const ws = requireWorkspace4(getWorkspace);
       const schemaDir = ws.dirs.userSchemaRoot;
-      if (!schemaDir || !fs13.existsSync(schemaDir)) {
+      if (!schemaDir || !fs16.existsSync(schemaDir)) {
         return {
           content: [
             {
@@ -2272,7 +2826,7 @@ function registerListDbExtensions(server, getWorkspace) {
       }
       const extensions = readSchemaDir(schemaDir);
       const result = extensions.map((ext) => ({
-        file: path10.basename(ext.sourceFile ?? ""),
+        file: path13.basename(ext.sourceFile ?? ""),
         extensionGroupName: ext.extensionGroupName,
         tableName: ext.dbTableName,
         coreTable: ext.coreTable ?? null,
@@ -2302,10 +2856,10 @@ function registerAnalyzeSchema(server, dict, getWorkspace) {
     "analyze_schema",
     "Query the data dictionary and workspace user_schema_root to surface existing custom tables and extensions, then recommend whether to extend an existing table or create a new one. Call this before scaffold_db_extension.",
     {
-      purpose: z3.string().describe(
+      purpose: z4.string().describe(
         'Plain-language description of what data you want to store (e.g. "track student library checkouts")'
       ),
-      coreTable: z3.string().optional().describe(
+      coreTable: z4.string().optional().describe(
         'The PS entity name the data relates to, if known (e.g. "Students", "Teachers", "Person"). CamelCase PS entity name.'
       )
     },
@@ -2319,7 +2873,7 @@ function registerAnalyzeSchema(server, dict, getWorkspace) {
         const haystack = `${t.name} ${t.title ?? ""} ${t.description ?? ""}`.toLowerCase();
         return keywords.some((k) => haystack.includes(k));
       });
-      const workspaceExtensions = schemaDir && fs13.existsSync(schemaDir) ? readSchemaDir(schemaDir) : [];
+      const workspaceExtensions = schemaDir && fs16.existsSync(schemaDir) ? readSchemaDir(schemaDir) : [];
       const workspaceMatches = workspaceExtensions.filter((ext) => {
         const haystack = `${ext.extensionGroupName} ${ext.dbTableName} ${ext.comment ?? ""} ${ext.fields.map((f) => f.name).join(" ")}`.toLowerCase();
         return keywords.some((k) => haystack.includes(k));
@@ -2373,7 +2927,7 @@ function registerAnalyzeSchema(server, dict, getWorkspace) {
                 nextStep,
                 warnings: [staffWarning, contactsWarning].filter(Boolean),
                 workspaceMatches: workspaceMatches.map((ext) => ({
-                  file: path10.basename(ext.sourceFile ?? ""),
+                  file: path13.basename(ext.sourceFile ?? ""),
                   extensionGroupName: ext.extensionGroupName,
                   dbTableName: ext.dbTableName,
                   extensionType: ext.extensionType,
@@ -2402,25 +2956,25 @@ function registerScaffoldDbExtension(server, getWorkspace) {
     "scaffold_db_extension",
     "Generate a user_schema_root XML file defining a new custom table extension. Returns the PS HTML reference syntax so the developer can immediately use the correct tags in custom pages.",
     {
-      extensionType: z3.enum(["one-to-one", "one-to-many", "independent"]).describe("How this table relates to the core table"),
-      coreTable: z3.string().optional().describe(
+      extensionType: z4.enum(["one-to-one", "one-to-many", "independent"]).describe("How this table relates to the core table"),
+      coreTable: z4.string().optional().describe(
         'CamelCase PS entity name for the core table (e.g. "Students", "Person"). Required for one-to-one and one-to-many. Omit for independent.'
       ),
-      extensionGroupName: z3.string().describe(
+      extensionGroupName: z4.string().describe(
         'Extension group name \u2014 maps to <extensionname> in XML. Will be uppercased and U_-prefixed if missing (e.g. "Laptop" \u2192 "U_LAPTOP").'
       ),
-      tableName: z3.string().optional().describe(
+      tableName: z4.string().optional().describe(
         "Actual DB table name (dbTableName in XML). Defaults to extensionGroupName for one-to-one. Required for one-to-many and independent when table name differs from group name."
       ),
-      comment: z3.string().optional().describe("Optional comment for the extendedTable element"),
-      fields: z3.array(FIELD_SCHEMA).describe("Fields to include in this extension"),
-      includeTrackingFields: z3.boolean().default(true).describe(
+      comment: z4.string().optional().describe("Optional comment for the extendedTable element"),
+      fields: z4.array(FIELD_SCHEMA).describe("Fields to include in this extension"),
+      includeTrackingFields: z4.boolean().default(true).describe(
         "Add conventional WhoModifiedId (Integer) and WhenModified (Date) tracking fields. Default: true."
       ),
-      force: z3.boolean().default(false).describe("Overwrite existing file without prompting (default: false)")
+      force: z4.boolean().default(false).describe("Overwrite existing file without prompting (default: false)")
     },
     async (params) => {
-      const ws = requireWorkspace3(getWorkspace);
+      const ws = requireWorkspace4(getWorkspace);
       const schemaDir = ws.dirs.userSchemaRoot;
       if (!schemaDir) {
         return {
@@ -2429,7 +2983,7 @@ function registerScaffoldDbExtension(server, getWorkspace) {
               type: "text",
               text: JSON.stringify({
                 error: "No user_schema_root directory found in workspace. Create the directory first.",
-                expectedPath: path10.join(ws.artifactsRoot, "user_schema_root")
+                expectedPath: path13.join(ws.artifactsRoot, "user_schema_root")
               })
             }
           ],
@@ -2496,8 +3050,8 @@ function registerScaffoldDbExtension(server, getWorkspace) {
         extensionType: params.extensionType
       };
       const fileName = `${dbTableName.toLowerCase()}.xml`;
-      const filePath = path10.join(schemaDir, fileName);
-      if (fs13.existsSync(filePath) && !params.force) {
+      const filePath = path13.join(schemaDir, fileName);
+      if (fs16.existsSync(filePath) && !params.force) {
         return {
           content: [
             {
@@ -2511,7 +3065,7 @@ function registerScaffoldDbExtension(server, getWorkspace) {
           isError: true
         };
       }
-      fs13.mkdirSync(schemaDir, { recursive: true });
+      fs16.mkdirSync(schemaDir, { recursive: true });
       writeSchemaXml(filePath, ext);
       const htmlRef = buildHtmlReference(ext);
       return {
@@ -2550,15 +3104,15 @@ function registerAddFieldToExtension(server, getWorkspace) {
     "add_field_to_extension",
     "Add one or more fields to an existing user_schema_root XML file in the workspace. Use when analyze_schema recommends extending an existing table.",
     {
-      extensionGroupName: z3.string().describe(
+      extensionGroupName: z4.string().describe(
         'Group name matching an existing file in user_schema_root/ (e.g. "U_LAPTOP" matches u_laptop.xml)'
       ),
-      fields: z3.array(FIELD_SCHEMA).describe("Fields to add")
+      fields: z4.array(FIELD_SCHEMA).describe("Fields to add")
     },
     async ({ extensionGroupName, fields }) => {
-      const ws = requireWorkspace3(getWorkspace);
+      const ws = requireWorkspace4(getWorkspace);
       const schemaDir = ws.dirs.userSchemaRoot;
-      if (!schemaDir || !fs13.existsSync(schemaDir)) {
+      if (!schemaDir || !fs16.existsSync(schemaDir)) {
         return {
           content: [
             {
@@ -2569,7 +3123,7 @@ function registerAddFieldToExtension(server, getWorkspace) {
           isError: true
         };
       }
-      const allFiles = fs13.readdirSync(schemaDir).filter((f) => f.endsWith(".xml"));
+      const allFiles = fs16.readdirSync(schemaDir).filter((f) => f.endsWith(".xml"));
       const targetFile = allFiles.find((f) => {
         const base = f.replace(/\.xml$/, "").toUpperCase();
         return base === extensionGroupName.toUpperCase() || base === normalizeGroupName(extensionGroupName).toUpperCase();
@@ -2577,7 +3131,7 @@ function registerAddFieldToExtension(server, getWorkspace) {
       if (!targetFile) {
         const byContent = allFiles.find((f) => {
           try {
-            const ext2 = readSchemaXml(path10.join(schemaDir, f));
+            const ext2 = readSchemaXml(path13.join(schemaDir, f));
             return ext2.extensionGroupName.toUpperCase() === normalizeGroupName(extensionGroupName).toUpperCase();
           } catch {
             return false;
@@ -2598,9 +3152,9 @@ function registerAddFieldToExtension(server, getWorkspace) {
           };
         }
       }
-      const filePath = path10.join(schemaDir, targetFile ?? allFiles.find((f) => {
+      const filePath = path13.join(schemaDir, targetFile ?? allFiles.find((f) => {
         try {
-          return readSchemaXml(path10.join(schemaDir, f)).extensionGroupName.toUpperCase() === normalizeGroupName(extensionGroupName).toUpperCase();
+          return readSchemaXml(path13.join(schemaDir, f)).extensionGroupName.toUpperCase() === normalizeGroupName(extensionGroupName).toUpperCase();
         } catch {
           return false;
         }
@@ -2651,7 +3205,7 @@ function registerAddFieldToExtension(server, getWorkspace) {
             type: "text",
             text: JSON.stringify({
               success: true,
-              file: path10.basename(filePath),
+              file: path13.basename(filePath),
               extensionGroupName: ext.extensionGroupName,
               addedFields: newFields.map((f) => ({ name: f.name, type: f.type })),
               totalFieldCount: ext.fields.length
@@ -2671,10 +3225,10 @@ function registerSchemaTools(server, dict, getWorkspace) {
 }
 
 // src/tools/queries.ts
-import { z as z4 } from "zod";
-import fs14 from "fs";
-import path11 from "path";
-function requireWorkspace4(getWorkspace) {
+import { z as z5 } from "zod";
+import fs17 from "fs";
+import path14 from "path";
+function requireWorkspace5(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
     throw new Error(
@@ -2713,40 +3267,40 @@ function registerScaffoldPowerquery(server, dict, getWorkspace) {
     "scaffold_powerquery",
     "Generate a named_queries.xml file with the correct PS structure. File and query naming follow 5-part recommended conventions by default.",
     {
-      queryName: z4.string().describe(
+      queryName: z5.string().describe(
         "Full query name attribute \u2014 must be unique across PS installation. Recommended: {tld}.{org}.{product}.{area}.{description} (5 parts)"
       ),
-      fileName: z4.string().optional().describe(
+      fileName: z5.string().optional().describe(
         "Output filename, must end in .named_queries.xml. Defaults to deriving from first 4 queryName segments."
       ),
-      coreTable: z4.string().optional().describe(
+      coreTable: z5.string().optional().describe(
         'PS core table entity name for this query (e.g. "students"). Required for DAT queries. Can be empty string for multi-table queries.'
       ),
-      flattened: z4.boolean().default(true).describe('Add flattened="true" attribute (standard for most queries)'),
-      isDat: z4.boolean().default(false).describe('Add dat="true" for PowerQuery DAT (requires PS 22.9+)'),
-      summary: z4.string().optional().describe("Short summary text"),
-      description: z4.string().optional().describe("Longer description text"),
-      columns: z4.array(
-        z4.object({
-          column: z4.string().describe('TABLE.FIELD reference (e.g. "students.dcid")'),
-          alias: z4.string().optional().describe("Column alias for Pattern A"),
-          description: z4.string().optional().describe("Human label for Pattern B")
+      flattened: z5.boolean().default(true).describe('Add flattened="true" attribute (standard for most queries)'),
+      isDat: z5.boolean().default(false).describe('Add dat="true" for PowerQuery DAT (requires PS 22.9+)'),
+      summary: z5.string().optional().describe("Short summary text"),
+      description: z5.string().optional().describe("Longer description text"),
+      columns: z5.array(
+        z5.object({
+          column: z5.string().describe('TABLE.FIELD reference (e.g. "students.dcid")'),
+          alias: z5.string().optional().describe("Column alias for Pattern A"),
+          description: z5.string().optional().describe("Human label for Pattern B")
         })
       ).default([]).describe("Column definitions"),
-      args: z4.array(
-        z4.object({
-          name: z4.string().describe(":paramname used in SQL"),
-          type: z4.string().optional().describe('Arg type: "primitive", "array", "date", etc.'),
-          column: z4.string().optional().describe("TABLE.FIELD for array args"),
-          required: z4.boolean().optional(),
-          description: z4.string().optional(),
-          default: z4.string().optional().describe("Default value (PS expression OK)")
+      args: z5.array(
+        z5.object({
+          name: z5.string().describe(":paramname used in SQL"),
+          type: z5.string().optional().describe('Arg type: "primitive", "array", "date", etc.'),
+          column: z5.string().optional().describe("TABLE.FIELD for array args"),
+          required: z5.boolean().optional(),
+          description: z5.string().optional(),
+          default: z5.string().optional().describe("Default value (PS expression OK)")
         })
       ).default([]).describe("Query parameters"),
-      sqlBody: z4.string().default("").describe("SQL SELECT body (placed inside CDATA)")
+      sqlBody: z5.string().default("").describe("SQL SELECT body (placed inside CDATA)")
     },
     async (params) => {
-      const ws = requireWorkspace4(getWorkspace);
+      const ws = requireWorkspace5(getWorkspace);
       const queriesDir = ws.dirs.queriesRoot;
       if (!queriesDir) {
         return {
@@ -2755,7 +3309,7 @@ function registerScaffoldPowerquery(server, dict, getWorkspace) {
               type: "text",
               text: JSON.stringify({
                 error: "No queries_root directory found in workspace.",
-                expectedPath: path11.join(ws.artifactsRoot, "queries_root")
+                expectedPath: path14.join(ws.artifactsRoot, "queries_root")
               })
             }
           ],
@@ -2787,7 +3341,7 @@ function registerScaffoldPowerquery(server, dict, getWorkspace) {
               type: "text",
               text: JSON.stringify({
                 error: `Query name "${params.queryName}" already exists in the workspace.`,
-                duplicateIn: existingFiles.filter((f) => f.queries.some((q) => q.name === params.queryName)).map((f) => path11.basename(f.sourceFile ?? ""))
+                duplicateIn: existingFiles.filter((f) => f.queries.some((q) => q.name === params.queryName)).map((f) => path14.basename(f.sourceFile ?? ""))
               })
             }
           ],
@@ -2877,15 +3431,15 @@ function registerScaffoldPowerquery(server, dict, getWorkspace) {
         }),
         sql: params.sqlBody
       };
-      const filePath = path11.join(queriesDir, fileName);
+      const filePath = path14.join(queriesDir, fileName);
       let queryFile;
-      if (fs14.existsSync(filePath)) {
+      if (fs17.existsSync(filePath)) {
         queryFile = readQueryXml(filePath);
         queryFile.queries.push(query);
       } else {
         queryFile = { queries: [query] };
       }
-      fs14.mkdirSync(queriesDir, { recursive: true });
+      fs17.mkdirSync(queriesDir, { recursive: true });
       writeQueryXml(filePath, queryFile);
       return {
         content: [
@@ -2897,7 +3451,7 @@ function registerScaffoldPowerquery(server, dict, getWorkspace) {
                 file: fileName,
                 path: filePath,
                 queryName: params.queryName,
-                action: fs14.existsSync(filePath) ? "added-to-existing" : "created-new",
+                action: fs17.existsSync(filePath) ? "added-to-existing" : "created-new",
                 validationIssues: issues
               },
               null,
@@ -2916,9 +3470,9 @@ function registerListPowerqueries(server, getWorkspace) {
     "List all named query definitions in the current workspace queries_root directory.",
     {},
     async () => {
-      const ws = requireWorkspace4(getWorkspace);
+      const ws = requireWorkspace5(getWorkspace);
       const queriesDir = ws.dirs.queriesRoot;
-      if (!queriesDir || !fs14.existsSync(queriesDir)) {
+      if (!queriesDir || !fs17.existsSync(queriesDir)) {
         return {
           content: [
             {
@@ -2930,7 +3484,7 @@ function registerListPowerqueries(server, getWorkspace) {
       }
       const queryFiles = readQueryDir(queriesDir);
       const result = queryFiles.map((f) => ({
-        file: path11.basename(f.sourceFile ?? ""),
+        file: path14.basename(f.sourceFile ?? ""),
         queryCount: f.queries.length,
         queries: f.queries.map((q) => ({
           name: q.name,
@@ -2966,12 +3520,12 @@ function registerValidateNamedQueries(server, dict, getWorkspace) {
     "validate_named_queries",
     "Validate named query XML files in the workspace. Checks structure, column references against data dictionary, arg/param consistency, and duplicate query names.",
     {
-      file: z4.string().optional().describe("Specific filename to validate. Validates all *.named_queries.xml files if omitted.")
+      file: z5.string().optional().describe("Specific filename to validate. Validates all *.named_queries.xml files if omitted.")
     },
     async ({ file }) => {
-      const ws = requireWorkspace4(getWorkspace);
+      const ws = requireWorkspace5(getWorkspace);
       const queriesDir = ws.dirs.queriesRoot;
-      if (!queriesDir || !fs14.existsSync(queriesDir)) {
+      if (!queriesDir || !fs17.existsSync(queriesDir)) {
         return {
           content: [
             {
@@ -2984,8 +3538,8 @@ function registerValidateNamedQueries(server, dict, getWorkspace) {
       }
       let filesToCheck;
       if (file) {
-        const target = path11.isAbsolute(file) ? file : path11.join(queriesDir, file);
-        if (!fs14.existsSync(target)) {
+        const target = path14.isAbsolute(file) ? file : path14.join(queriesDir, file);
+        if (!fs17.existsSync(target)) {
           return {
             content: [
               {
@@ -2998,7 +3552,7 @@ function registerValidateNamedQueries(server, dict, getWorkspace) {
         }
         filesToCheck = [target];
       } else {
-        filesToCheck = fs14.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml")).map((f) => path11.join(queriesDir, f));
+        filesToCheck = fs17.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml")).map((f) => path14.join(queriesDir, f));
       }
       const allQueryFiles = [];
       for (const fp of filesToCheck) {
@@ -3011,13 +3565,13 @@ function registerValidateNamedQueries(server, dict, getWorkspace) {
       for (const qf of allQueryFiles) {
         for (const q of qf.queries) {
           const existing = queryNameCount.get(q.name) ?? [];
-          existing.push(path11.basename(qf.sourceFile ?? ""));
+          existing.push(path14.basename(qf.sourceFile ?? ""));
           queryNameCount.set(q.name, existing);
         }
       }
       const fileResults = [];
       for (const fp of filesToCheck) {
-        const fileName = path11.basename(fp);
+        const fileName = path14.basename(fp);
         let qf;
         try {
           qf = readQueryXml(fp);
@@ -3124,12 +3678,12 @@ function registerQueryTools(server, dict, getWorkspace) {
 }
 
 // src/tools/access.ts
-import { z as z5 } from "zod";
-import fs16 from "fs";
+import { z as z6 } from "zod";
+import fs19 from "fs";
 
 // src/lib/access-sync.ts
-import fs15 from "fs";
-import path12 from "path";
+import fs18 from "fs";
+import path15 from "path";
 function extractAccessCommentFields(rawXml) {
   const refs = [];
   const pattern = /<!--\s*access:\s*([^\s.>]+)\.([^\s.>]+)\s*-->/gi;
@@ -3143,12 +3697,12 @@ function extractAccessCommentFields(rawXml) {
   return refs;
 }
 function collectQueryFieldRefs(queriesDir) {
-  if (!fs15.existsSync(queriesDir)) return [];
-  const files = fs15.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
+  if (!fs18.existsSync(queriesDir)) return [];
+  const files = fs18.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
   const seen = /* @__PURE__ */ new Set();
   const refs = [];
   for (const file of files) {
-    const fp = path12.join(queriesDir, file);
+    const fp = path15.join(queriesDir, file);
     try {
       const qf = readQueryXml(fp);
       for (const ref of extractFieldRefs(qf)) {
@@ -3161,7 +3715,7 @@ function collectQueryFieldRefs(queriesDir) {
     } catch {
     }
     try {
-      const rawXml = fs15.readFileSync(fp, "utf-8");
+      const rawXml = fs18.readFileSync(fp, "utf-8");
       for (const ref of extractAccessCommentFields(rawXml)) {
         const key = `${ref.table}.${ref.field}`;
         if (!seen.has(key)) {
@@ -3190,7 +3744,7 @@ function diffAccessRequest(incoming, existing) {
 }
 
 // src/tools/access.ts
-function requireWorkspace5(getWorkspace) {
+function requireWorkspace6(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
     throw new Error(
@@ -3203,15 +3757,15 @@ function registerSyncAccessRequest(server, dict, getWorkspace) {
   loggedTool(
     server,
     "sync_access_request",
-    "Scan all named query XML files in queries_root for TABLE.FIELD column references (both column patterns and <!-- access: TABLE.FIELD --> comments) and rebuild the access_request block in plugin.xml. Ports sync_plugin_access_request.rb. U_* custom tables are skipped automatically.",
+    "Scan all named query XML files in queries_root for TABLE.FIELD column references (both column patterns and <!-- access: TABLE.FIELD --> comments) and update the access_request block in plugin.xml: fields no query uses are removed and new ones added as ViewOnly; existing fields, and the rest of the file, are left unchanged. Ports sync_plugin_access_request.rb. U_* custom tables are skipped automatically.",
     {
-      dryRun: z5.boolean().default(false).describe("If true, return the diff without modifying plugin.xml (default: false)")
+      dryRun: z6.boolean().default(false).describe("If true, return the diff without modifying plugin.xml (default: false)")
     },
     async ({ dryRun }) => {
-      const ws = requireWorkspace5(getWorkspace);
+      const ws = requireWorkspace6(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
       const queriesDir = ws.dirs.queriesRoot;
-      if (!fs16.existsSync(pluginXmlPath)) {
+      if (!fs19.existsSync(pluginXmlPath)) {
         return {
           content: [
             {
@@ -3237,12 +3791,10 @@ function registerSyncAccessRequest(server, dict, getWorkspace) {
         }
       }
       if (!dryRun) {
-        pluginData.accessRequest = incomingRefs.map((r) => ({
-          table: r.table,
-          field: r.field,
-          access: "ViewOnly"
-        }));
-        writePluginXml(pluginXmlPath, pluginData);
+        editAccessFields(pluginXmlPath, {
+          remove: diff.removed,
+          add: diff.added.map((r) => ({ table: r.table, field: r.field, access: "ViewOnly" }))
+        });
       }
       return {
         content: [
@@ -3259,7 +3811,7 @@ function registerSyncAccessRequest(server, dict, getWorkspace) {
                   unchanged: diff.unchanged.length
                 },
                 warnings: dictWarnings,
-                queriesScanned: queriesDir ? fs16.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml")).length : 0
+                queriesScanned: queriesDir ? fs19.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml")).length : 0
               },
               null,
               2
@@ -3274,16 +3826,16 @@ function registerAddAccessField(server, dict, getWorkspace) {
   loggedTool(
     server,
     "add_access_field",
-    "Add a single TABLE.FIELD entry to the access_request block in plugin.xml. Validates against the data dictionary. Use sync_access_request to rebuild the full block from named queries.",
+    "Add a single TABLE.FIELD entry to the access_request block in plugin.xml, in sorted position, changing nothing else in the file. Validates against the data dictionary. Use sync_access_request to rebuild the full block from named queries.",
     {
-      table: z5.string().describe('Table name (e.g. "STUDENTS")'),
-      field: z5.string().describe('Field name (e.g. "DCID")'),
-      access: z5.enum(["ViewOnly", "FullAccess"]).default("ViewOnly").describe("Access level (default: ViewOnly)")
+      table: z6.string().describe('Table name (e.g. "STUDENTS")'),
+      field: z6.string().describe('Field name (e.g. "DCID")'),
+      access: z6.enum(["ViewOnly", "FullAccess"]).default("ViewOnly").describe("Access level (default: ViewOnly)")
     },
     async ({ table, field, access }) => {
-      const ws = requireWorkspace5(getWorkspace);
+      const ws = requireWorkspace6(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (!fs16.existsSync(pluginXmlPath)) {
+      if (!fs19.existsSync(pluginXmlPath)) {
         return {
           content: [
             {
@@ -3326,14 +3878,7 @@ function registerAddAccessField(server, dict, getWorkspace) {
         field: fieldUpper,
         access
       };
-      pluginData.accessRequest = [
-        ...pluginData.accessRequest,
-        newField
-      ].sort((a, b) => {
-        if (a.table !== b.table) return a.table.localeCompare(b.table);
-        return a.field.localeCompare(b.field);
-      });
-      writePluginXml(pluginXmlPath, pluginData);
+      editAccessFields(pluginXmlPath, { add: [newField] });
       return {
         content: [
           {
@@ -3357,13 +3902,13 @@ function registerAccessTools(server, dict, getWorkspace) {
 }
 
 // src/tools/permissions.ts
-import { z as z6 } from "zod";
-import fs18 from "fs";
-import path13 from "path";
+import { z as z7 } from "zod";
+import fs21 from "fs";
+import path16 from "path";
 
 // src/lib/permission-xml.ts
 import { create as create4 } from "xmlbuilder2";
-import fs17 from "fs";
+import fs20 from "fs";
 function buildPermissionXml(mappings) {
   const doc = create4({ version: "1.0", encoding: "UTF-8" });
   const root = doc.ele("permission_mappings");
@@ -3382,11 +3927,11 @@ function buildPermissionXml(mappings) {
   return doc.end({ prettyPrint: true });
 }
 function writePermissionXml(filePath, mappings) {
-  fs17.writeFileSync(filePath, buildPermissionXml(mappings), "utf-8");
+  fs20.writeFileSync(filePath, buildPermissionXml(mappings), "utf-8");
 }
 
 // src/tools/permissions.ts
-function requireWorkspace6(getWorkspace) {
+function requireWorkspace7(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
     throw new Error(
@@ -3401,24 +3946,24 @@ function registerPermissionTools(server, getWorkspace) {
     "scaffold_permission_mapping",
     "Generate a permissions_root XML file that grants PS pages access to named query or table endpoints. Each sourcePage + operation + endpoint triple becomes one <implies> element.",
     {
-      fileName: z6.string().describe(
+      fileName: z7.string().describe(
         'Output filename, must end in ".permission_mappings.xml" (e.g. "org.tulsaschools.data.students.permission_mappings.xml")'
       ),
-      mappings: z6.array(
-        z6.object({
-          sourcePage: z6.string().describe(
+      mappings: z7.array(
+        z7.object({
+          sourcePage: z7.string().describe(
             'PS page path that needs access, e.g. "/admin/students/student_ids.html"'
           ),
-          allowedOperations: z6.array(z6.enum(["get", "post", "put", "delete"])).min(1).describe("HTTP operations to allow on the target endpoint"),
-          targetEndpoint: z6.string().describe(
+          allowedOperations: z7.array(z7.enum(["get", "post", "put", "delete"])).min(1).describe("HTTP operations to allow on the target endpoint"),
+          targetEndpoint: z7.string().describe(
             "Target endpoint: /ws/schema/query/{queryName} for named queries (always post), /ws/schema/table/{TableName} for table CRUD, /ws/schema/table/{TableName}/# for specific records (PUT/DELETE)"
           )
         })
       ).min(1).describe("Permission mappings to generate"),
-      force: z6.boolean().default(false).describe("Overwrite existing file without prompting (default: false)")
+      force: z7.boolean().default(false).describe("Overwrite existing file without prompting (default: false)")
     },
     async ({ fileName, mappings, force }) => {
-      const ws = requireWorkspace6(getWorkspace);
+      const ws = requireWorkspace7(getWorkspace);
       const permsDir = ws.dirs.permissionsRoot;
       if (!permsDir) {
         return {
@@ -3427,7 +3972,7 @@ function registerPermissionTools(server, getWorkspace) {
               type: "text",
               text: JSON.stringify({
                 error: "No permissions_root directory found in workspace.",
-                expectedPath: path13.join(ws.artifactsRoot, "permissions_root")
+                expectedPath: path16.join(ws.artifactsRoot, "permissions_root")
               })
             }
           ],
@@ -3447,8 +3992,8 @@ function registerPermissionTools(server, getWorkspace) {
           isError: true
         };
       }
-      const filePath = path13.join(permsDir, fileName);
-      if (fs18.existsSync(filePath) && !force) {
+      const filePath = path16.join(permsDir, fileName);
+      if (fs21.existsSync(filePath) && !force) {
         return {
           content: [
             {
@@ -3472,7 +4017,7 @@ function registerPermissionTools(server, getWorkspace) {
           });
         }
       }
-      fs18.mkdirSync(permsDir, { recursive: true });
+      fs21.mkdirSync(permsDir, { recursive: true });
       writePermissionXml(filePath, flat);
       return {
         content: [
@@ -3497,7 +4042,7 @@ function registerPermissionTools(server, getWorkspace) {
 }
 
 // src/tools/lessons.ts
-import { z as z7 } from "zod";
+import { z as z8 } from "zod";
 var TOPIC_VALUES = [
   "named-queries",
   "db-extensions",
@@ -3514,15 +4059,15 @@ function registerLessonTools(server, lessonsDir) {
     "record_lesson",
     "Save a lesson learned, coding pattern, gotcha, or solution to a challenge encountered while building PowerSchool plugins. Lessons persist across sessions and are surfaced via ps://lessons/* resources. Use this to capture non-obvious behavior, workarounds, and hard-won insights.",
     {
-      title: z7.string().describe('Short, descriptive title for the lesson \u2014 e.g. "tlist_child requires 3-part table path"'),
-      topic: z7.enum(TOPIC_VALUES).describe(
+      title: z8.string().describe('Short, descriptive title for the lesson \u2014 e.g. "tlist_child requires 3-part table path"'),
+      topic: z8.enum(TOPIC_VALUES).describe(
         "Category: named-queries | db-extensions | permissions | ps-html | plugin-xml | access-request | packaging | general"
       ),
-      content: z7.string().describe(
+      content: z8.string().describe(
         "Full lesson content in Markdown. Include: what the problem/pattern is, why it behaves this way, how to handle it, and a concrete example where helpful."
       ),
-      tags: z7.array(z7.string()).default([]).describe('Searchable tags, e.g. ["tlist", "one-to-many", "coreTable"]'),
-      id: z7.string().optional().describe(
+      tags: z8.array(z8.string()).default([]).describe('Searchable tags, e.g. ["tlist", "one-to-many", "coreTable"]'),
+      id: z8.string().optional().describe(
         'Optional explicit slug ID (e.g. "tlist-child-3-part-path"). If omitted, derived from title. Providing the same ID as an existing lesson updates it in place.'
       )
     },
@@ -3560,8 +4105,8 @@ function registerLessonTools(server, lessonsDir) {
     "list_lessons",
     "List or search saved lessons learned about PowerSchool plugin development. Returns lesson summaries (no full content). Use get_lesson to read the full content of a specific lesson.",
     {
-      query: z7.string().optional().describe("Optional search string \u2014 matches against title, content, topic, and tags"),
-      topic: z7.enum(TOPIC_VALUES).optional().describe("Filter to a specific topic category")
+      query: z8.string().optional().describe("Optional search string \u2014 matches against title, content, topic, and tags"),
+      topic: z8.enum(TOPIC_VALUES).optional().describe("Filter to a specific topic category")
     },
     async ({ query, topic }) => {
       let lessons = query ? searchLessons(lessonsDir, query) : listLessons(lessonsDir);
@@ -3591,7 +4136,7 @@ function registerLessonTools(server, lessonsDir) {
     "get_lesson",
     "Read the full content of a saved lesson by its ID.",
     {
-      id: z7.string().describe("Lesson ID (from list_lessons)")
+      id: z8.string().describe("Lesson ID (from list_lessons)")
     },
     async ({ id }) => {
       const lesson = getLesson(lessonsDir, id);
@@ -3621,7 +4166,7 @@ function registerLessonTools(server, lessonsDir) {
     "delete_lesson",
     "Delete a saved lesson by its ID.",
     {
-      id: z7.string().describe("Lesson ID to delete (from list_lessons)")
+      id: z8.string().describe("Lesson ID to delete (from list_lessons)")
     },
     async ({ id }) => {
       const deleted = deleteLesson(lessonsDir, id);
@@ -3649,20 +4194,20 @@ function registerLessonTools(server, lessonsDir) {
 }
 
 // src/tools/oracle.ts
-import { z as z9 } from "zod";
+import { z as z10 } from "zod";
 
 // src/lib/oracle.ts
 import oracledb from "oracledb";
 
 // src/lib/ps-servers.ts
-import { z as z8 } from "zod";
+import { z as z9 } from "zod";
 var PS_SERVERS = {
   pstest: { hostVar: "PSTEST_HOST", uriVar: "PSTEST_URI" },
   psdev: { hostVar: "PSDEV_HOST", uriVar: "PSDEV_URI" },
   psprod: { hostVar: "PROD_HOST", uriVar: "PSPROD_URI" }
 };
 var DEFAULT_PS_SERVER = "pstest";
-var psServerParam = z8.enum(["pstest", "psdev", "psprod"]).default(DEFAULT_PS_SERVER).describe("Target PowerSchool server. Always use pstest unless the user asks for psdev/psprod or the task clearly requires it (e.g. verifying production data).");
+var psServerParam = z9.enum(["pstest", "psdev", "psprod"]).default(DEFAULT_PS_SERVER).describe("Target PowerSchool server. Always use pstest unless the user asks for psdev/psprod or the task clearly requires it (e.g. verifying production data).");
 
 // src/lib/oracle.ts
 function getOracleConfig(server = DEFAULT_PS_SERVER) {
@@ -3731,7 +4276,7 @@ async function runOracleQuery(sql, binds = {}, limit = 100, server = DEFAULT_PS_
 }
 
 // src/tools/oracle.ts
-function requireWorkspace7(getWorkspace) {
+function requireWorkspace8(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
     throw new Error(
@@ -3775,9 +4320,9 @@ function registerOracleTools(server, getWorkspace) {
     "oracle_run_query",
     "Run a SELECT statement against the live PowerSchool Oracle database. Only SELECT is allowed.",
     {
-      sql: z9.string().describe("SELECT statement to execute. Use named binds with :name syntax."),
-      binds: z9.record(z9.unknown()).optional().describe('Named bind variables, e.g. { "studentId": 12345 }'),
-      limit: z9.number().int().min(1).max(1e3).default(100).describe("Max rows to return (default 100, max 1000)"),
+      sql: z10.string().describe("SELECT statement to execute. Use named binds with :name syntax."),
+      binds: z10.record(z10.unknown()).optional().describe('Named bind variables, e.g. { "studentId": 12345 }'),
+      limit: z10.number().int().min(1).max(1e3).default(100).describe("Max rows to return (default 100, max 1000)"),
       server: psServerParam
     },
     async ({ sql, binds = {}, limit, server: server2 }) => {
@@ -3794,8 +4339,8 @@ function registerOracleTools(server, getWorkspace) {
     "oracle_describe_table",
     "Get live column metadata for a PowerSchool Oracle table from ALL_TAB_COLUMNS.",
     {
-      tableName: z9.string().describe("Table name (e.g. STUDENTS, U_MY_EXTENSION). Case-insensitive."),
-      owner: z9.string().optional().describe("Schema owner filter (e.g. SISDBA). Omit to search all accessible owners."),
+      tableName: z10.string().describe("Table name (e.g. STUDENTS, U_MY_EXTENSION). Case-insensitive."),
+      owner: z10.string().optional().describe("Schema owner filter (e.g. SISDBA). Omit to search all accessible owners."),
       server: psServerParam
     },
     async ({ tableName, owner, server: server2 }) => {
@@ -3829,8 +4374,8 @@ function registerOracleTools(server, getWorkspace) {
     "oracle_list_tables",
     "List Oracle tables accessible to the DB user, with optional prefix filter. Useful for finding custom U_ plugin tables.",
     {
-      prefix: z9.string().optional().describe('Filter by table name prefix (e.g. "U_" for custom plugin tables). Omit for all tables.'),
-      owner: z9.string().optional().describe('Filter by schema owner (e.g. "SISDBA"). Omit to search all accessible owners.'),
+      prefix: z10.string().optional().describe('Filter by table name prefix (e.g. "U_" for custom plugin tables). Omit for all tables.'),
+      owner: z10.string().optional().describe('Filter by schema owner (e.g. "SISDBA"). Omit to search all accessible owners.'),
       server: psServerParam
     },
     async ({ prefix, owner, server: server2 }) => {
@@ -3852,14 +4397,14 @@ function registerOracleTools(server, getWorkspace) {
     "oracle_run_named_query",
     "Find a named query in the workspace named_queries.xml files and execute it against the live PowerSchool Oracle database. Translates ~[args.x] placeholders to Oracle :x binds.",
     {
-      queryName: z9.string().describe("The name= attribute of the query in named_queries.xml (e.g. com.example.plugin.myQuery)"),
-      args: z9.record(z9.unknown()).optional().describe('Argument values matching the <args> definition in the query, e.g. { "studentId": 12345 }'),
-      limit: z9.number().int().min(1).max(1e3).default(100).describe("Max rows to return (default 100, max 1000)"),
+      queryName: z10.string().describe("The name= attribute of the query in named_queries.xml (e.g. com.example.plugin.myQuery)"),
+      args: z10.record(z10.unknown()).optional().describe('Argument values matching the <args> definition in the query, e.g. { "studentId": 12345 }'),
+      limit: z10.number().int().min(1).max(1e3).default(100).describe("Max rows to return (default 100, max 1000)"),
       server: psServerParam
     },
     async ({ queryName, args = {}, limit, server: server2 }) => {
       try {
-        const ws = requireWorkspace7(getWorkspace);
+        const ws = requireWorkspace8(getWorkspace);
         if (!ws.dirs.queriesRoot) {
           return err({ error: "No queries_root directory found in this workspace." });
         }
@@ -3889,7 +4434,7 @@ function registerOracleTools(server, getWorkspace) {
 }
 
 // src/tools/postgres.ts
-import { z as z10 } from "zod";
+import { z as z11 } from "zod";
 
 // src/lib/pg.ts
 import { Pool } from "pg";
@@ -3965,9 +4510,9 @@ function registerPostgresTools(server) {
     "pg_run_query",
     'Run a SELECT statement against the local tpsdata_development PostgreSQL database. Only SELECT is allowed. Use $1, $2, \u2026 for positional parameters. Table names containing "/" (e.g. "mastery_connect/scores") must be double-quoted in SQL.',
     {
-      sql: z10.string().describe("SELECT statement to execute. Use $1, $2, \u2026 for positional parameters."),
-      params: z10.array(z10.unknown()).optional().describe("Positional parameter values matching $1, $2, \u2026 in the SQL"),
-      limit: z10.number().int().min(1).max(1e3).default(100).describe("Max rows to return (default 100, max 1000)")
+      sql: z11.string().describe("SELECT statement to execute. Use $1, $2, \u2026 for positional parameters."),
+      params: z11.array(z11.unknown()).optional().describe("Positional parameter values matching $1, $2, \u2026 in the SQL"),
+      limit: z11.number().int().min(1).max(1e3).default(100).describe("Max rows to return (default 100, max 1000)")
     },
     async ({ sql, params = [], limit }) => {
       try {
@@ -3983,8 +4528,8 @@ function registerPostgresTools(server) {
     "pg_describe_table",
     "Get column metadata for a tpsdata_development table from information_schema.columns.",
     {
-      tableName: z10.string().describe('Table name (e.g. "students", "daily_attendances_2025"). Use the exact name \u2014 case-sensitive.'),
-      schema: z10.string().default("public").describe("Schema name (default: public)")
+      tableName: z11.string().describe('Table name (e.g. "students", "daily_attendances_2025"). Use the exact name \u2014 case-sensitive.'),
+      schema: z11.string().default("public").describe("Schema name (default: public)")
     },
     async ({ tableName, schema }) => {
       try {
@@ -4016,8 +4561,8 @@ function registerPostgresTools(server) {
     "pg_list_tables",
     'List tables in the tpsdata_development PostgreSQL database. Some table names contain "/" (e.g. "mastery_connect/scores") and require double-quoting in SQL.',
     {
-      search: z10.string().optional().describe('Case-insensitive substring filter on table name (e.g. "attendance" or "mastery")'),
-      schema: z10.string().default("public").describe("Schema name (default: public)")
+      search: z11.string().optional().describe('Case-insensitive substring filter on table name (e.g. "attendance" or "mastery")'),
+      schema: z11.string().default("public").describe("Schema name (default: public)")
     },
     async ({ search, schema }) => {
       try {
@@ -4071,7 +4616,7 @@ function get(url, jar) {
         method: "GET",
         rejectUnauthorized: false,
         headers: {
-          "User-Agent": "ps-mcp-server/0.1.0",
+          "User-Agent": "ps-mcp-server/0.2.0",
           Accept: "application/json",
           Cookie: cookieHeader(jar)
         }
@@ -4103,7 +4648,7 @@ function post(url, jar, body) {
         method: "POST",
         rejectUnauthorized: false,
         headers: {
-          "User-Agent": "ps-mcp-server/0.1.0",
+          "User-Agent": "ps-mcp-server/0.2.0",
           "Content-Type": "application/x-www-form-urlencoded",
           "Content-Length": Buffer.byteLength(body),
           Cookie: cookieHeader(jar),
@@ -4146,15 +4691,15 @@ async function authenticate(baseUrl, user, password) {
   }
   return jar;
 }
-async function fetchJson(baseUrl, path15, jar) {
-  const resp = await get(new URL2(path15, baseUrl), jar);
+async function fetchJson(baseUrl, path18, jar) {
+  const resp = await get(new URL2(path18, baseUrl), jar);
   if (resp.status !== 200) {
-    throw new Error(`GET ${path15} returned HTTP ${resp.status}`);
+    throw new Error(`GET ${path18} returned HTTP ${resp.status}`);
   }
   try {
     return JSON.parse(resp.body);
   } catch {
-    throw new Error(`GET ${path15} returned non-JSON: ${resp.body.slice(0, 200)}`);
+    throw new Error(`GET ${path18} returned non-JSON: ${resp.body.slice(0, 200)}`);
   }
 }
 async function fetchPsServerContext(baseUrl, user, password) {
@@ -4222,15 +4767,15 @@ function registerServerTools(server) {
 }
 
 // src/prompts/index.ts
-import { z as z11 } from "zod";
+import { z as z12 } from "zod";
 function registerPrompts(server) {
   server.prompt(
     "design_powerquery",
     "Design a PowerSchool named query (PowerQuery) for a described data need. Guides you through naming conventions, column references, parameter binding, and produces a ready-to-use scaffold_powerquery tool call.",
     {
-      description: z11.string().describe('What data is needed \u2014 e.g. "list active students with their homeroom teacher name"'),
-      targetTable: z11.string().describe('Primary PS table to query \u2014 e.g. "STUDENTS"'),
-      psVersion: z11.string().optional().describe("PowerSchool version (optional) \u2014 affects available columns and syntax")
+      description: z12.string().describe('What data is needed \u2014 e.g. "list active students with their homeroom teacher name"'),
+      targetTable: z12.string().describe('Primary PS table to query \u2014 e.g. "STUDENTS"'),
+      psVersion: z12.string().optional().describe("PowerSchool version (optional) \u2014 affects available columns and syntax")
     },
     ({ description, targetTable, psVersion }) => ({
       messages: [
@@ -4292,8 +4837,8 @@ Please proceed with designing the query for: **${description}**`
     "design_db_extension",
     "Design a PowerSchool database extension (user_schema_root XML). Determines whether to extend an existing table or create a new one, then guides you to the right scaffold or add-field tool call.",
     {
-      description: z11.string().describe('What data to capture \u2014 e.g. "track student laptop assignments"'),
-      coreTable: z11.string().optional().describe('PS core table to extend, if known \u2014 e.g. "Students". Omit for independent tables.')
+      description: z12.string().describe('What data to capture \u2014 e.g. "track student laptop assignments"'),
+      coreTable: z12.string().optional().describe('PS core table to extend, if known \u2014 e.g. "Students". Omit for independent tables.')
     },
     ({ description, coreTable }) => ({
       messages: [
@@ -4352,7 +4897,7 @@ Please proceed by calling \`analyze_schema\` for: **${description}**${coreTable 
     "explain_pshtml_tag",
     "Explain a PowerSchool HTML tag pattern, its syntax, and usage. Looks up the tag in the ps-mcp tag reference and provides a plain-language explanation with examples.",
     {
-      tagPattern: z11.string().describe('The tag or pattern to explain \u2014 e.g. "~[tlist_sql", "~(*powerquery", "~[DirectTable.Select"')
+      tagPattern: z12.string().describe('The tag or pattern to explain \u2014 e.g. "~[tlist_sql", "~(*powerquery", "~[DirectTable.Select"')
     },
     ({ tagPattern }) => ({
       messages: [
@@ -4385,9 +4930,9 @@ Please look up and explain: \`${tagPattern}\``
     "design_permission_mapping",
     "Design a PowerSchool permission mapping file that grants PS pages access to named query or table endpoints. Produces a ready-to-use scaffold_permission_mapping tool call.",
     {
-      tableName: z11.string().describe('The endpoint table or query to grant access to \u2014 e.g. "U_Laptops" or "com.example.data.students.active"'),
-      operations: z11.string().describe('Comma-separated HTTP operations to allow \u2014 e.g. "get,post" or "get,post,put,delete"'),
-      sourcePages: z11.string().describe('Comma-separated PS page paths that need access \u2014 e.g. "/admin/students/student_ids.html,/guardian/portal.html"')
+      tableName: z12.string().describe('The endpoint table or query to grant access to \u2014 e.g. "U_Laptops" or "com.example.data.students.active"'),
+      operations: z12.string().describe('Comma-separated HTTP operations to allow \u2014 e.g. "get,post" or "get,post,put,delete"'),
+      sourcePages: z12.string().describe('Comma-separated PS page paths that need access \u2014 e.g. "/admin/students/student_ids.html,/guardian/portal.html"')
     },
     ({ tableName, operations, sourcePages }) => ({
       messages: [
@@ -4440,17 +4985,17 @@ Please design the permission mapping for endpoint: **${tableName}**`
 
 // src/server.ts
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path14.dirname(__filename);
-var PROJECT_ROOT = path14.join(__dirname, "..");
-var DOCS_DIR = path14.join(PROJECT_ROOT, ".docs");
-var LESSONS_DIR = path14.join(PROJECT_ROOT, ".docs", "lessons");
+var __dirname = path17.dirname(__filename);
+var PROJECT_ROOT = path17.join(__dirname, "..");
+var DOCS_DIR = path17.join(PROJECT_ROOT, ".docs");
+var LESSONS_DIR = path17.join(PROJECT_ROOT, ".docs", "lessons");
 async function createServer() {
-  const tagsDir = path14.join(DOCS_DIR, "tags");
-  if (!fs19.existsSync(tagsDir)) {
+  const tagsDir = path17.join(DOCS_DIR, "tags");
+  if (!fs22.existsSync(tagsDir)) {
     throw new Error(`Tags directory not found: ${tagsDir}`);
   }
-  const csvPath = path14.join(DOCS_DIR, "data_dictionary.csv");
-  if (!fs19.existsSync(csvPath)) {
+  const csvPath = path17.join(DOCS_DIR, "data_dictionary.csv");
+  if (!fs22.existsSync(csvPath)) {
     throw new Error(`Data dictionary not found: ${csvPath}`);
   }
   log("INFO", "Loading tag index...");
@@ -4467,7 +5012,7 @@ async function createServer() {
   }
   const server = new McpServer4({
     name: "ps-mcp",
-    version: "0.1.1"
+    version: "0.2.0"
   });
   const getWorkspace = () => detectWorkspace();
   registerTagResources(server, tagIndex);
@@ -4477,6 +5022,7 @@ async function createServer() {
   registerLessonResources(server, LESSONS_DIR);
   registerPluginTools(server, dict, getWorkspace);
   registerPackageTools(server, getWorkspace);
+  registerReleaseTools(server, getWorkspace);
   registerSchemaTools(server, dict, getWorkspace);
   registerQueryTools(server, dict, getWorkspace);
   registerAccessTools(server, dict, getWorkspace);

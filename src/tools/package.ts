@@ -3,9 +3,9 @@ import { z } from 'zod';
 import path from 'path';
 import { loggedTool } from '../lib/logger.js';
 import { WorkspaceContext } from '../lib/workspace.js';
-import { readPluginXml, writePluginXml } from '../lib/plugin-xml.js';
+import { readPluginXml, setPluginVersion, setPluginAttribute } from '../lib/plugin-xml.js';
 import { validateForPackage, buildPluginZip, defaultPackagePath } from '../lib/packager.js';
-import { readQueryXml, writeQueryXml } from '../lib/query-xml.js';
+import { renameQueryNamespace } from '../lib/query-xml.js';
 import fs from 'fs';
 
 function requireWorkspace(getWorkspace: () => WorkspaceContext | null): WorkspaceContext {
@@ -36,7 +36,7 @@ export function registerPackageTools(
 ): void {
   loggedTool(server,
     'bump_plugin_version',
-    'Update the version attribute in plugin.xml. Port of the release.rb script. Provide either an explicit version string or a bump direction (major/minor/patch).',
+    'Update the version attribute in plugin.xml, changing nothing else in the file. Port of the release.rb script. Provide either an explicit version string or a bump direction (major/minor/patch).',
     {
       version: z
         .string()
@@ -123,8 +123,7 @@ export function registerPackageTools(
         }
       }
 
-      data.version = newVersion;
-      writePluginXml(pluginXmlPath, data);
+      setPluginVersion(pluginXmlPath, newVersion);
 
       return {
         content: [
@@ -257,7 +256,7 @@ export function registerPackageTools(
 
   loggedTool(server,
     'rename_plugin',
-    'Refactor plugin name and all query/permission namespaces (ports rename.rb). Updates the plugin.xml name attribute, replaces oldNamespace prefix in every <query name> value, renames .named_queries.xml and .permission_mappings.xml files that use the old namespace as a filename prefix.',
+    'Refactor plugin name and all query/permission namespaces (ports rename.rb). Updates the plugin.xml name attribute, replaces oldNamespace prefix in every <query name> value (editing only those attributes; the rest of each file is unchanged), renames .named_queries.xml and .permission_mappings.xml files that use the old namespace as a filename prefix.',
     {
       oldNamespace: z
         .string()
@@ -291,9 +290,7 @@ export function registerPackageTools(
             isError: true,
           };
         }
-        const pluginData = readPluginXml(ws.pluginXmlPath);
-        pluginData.name = newPluginName;
-        writePluginXml(ws.pluginXmlPath, pluginData);
+        setPluginAttribute(ws.pluginXmlPath, 'name', newPluginName);
       }
 
       // 2. Rename query names and files in queries_root
@@ -306,20 +303,10 @@ export function registerPackageTools(
         for (const fileName of queryFiles) {
           const filePath = path.join(queriesDir, fileName);
 
-          // Update query name attributes
+          // Update query name attributes (only those attributes change in the file)
           try {
-            const qf = readQueryXml(filePath);
-            let changed = false;
-            for (const q of qf.queries) {
-              if (q.name.startsWith(`${oldNamespace}.`)) {
-                const oldName = q.name;
-                q.name = newNamespace + q.name.slice(oldNamespace.length);
-                updatedQueryNames.push({ file: fileName, old: oldName, new: q.name });
-                changed = true;
-              }
-            }
-            if (changed) {
-              writeQueryXml(filePath, qf);
+            for (const r of renameQueryNamespace(filePath, oldNamespace, newNamespace)) {
+              updatedQueryNames.push({ file: fileName, ...r });
             }
           } catch {
             // Skip unreadable files
