@@ -11,6 +11,7 @@ import {
   writePluginXml,
   PluginXmlData,
 } from '../lib/plugin-xml.js';
+import { defaultPackagePath } from '../lib/packager.js';
 
 // ---- Helpers ---------------------------------------------------------------
 
@@ -74,15 +75,8 @@ function registerGetPluginInfo(
       const data = readPluginXml(pluginXmlPath);
       const dirs = ws.dirs;
 
-      // Compute expected package output path (mirrors package_plugin logic)
-      const safeName = (data.name || 'plugin').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const safeVersion = (data.version || '0.0.0').replace(/[^a-zA-Z0-9._-]/g, '_');
-      // For flat layouts dist/ lives inside artifactsRoot; for src-based it lives beside src/ at the project root.
-      const distDir = ws.layout === 'flat'
-        ? path.join(ws.artifactsRoot, 'dist')
-        : path.join(ws.artifactsRoot, '..', 'dist');
-      const expectedZipName = `${safeName}-v${safeVersion}.zip`;
-      const expectedZipPath = path.join(distDir, expectedZipName);
+      // Compute expected package output path (same logic as package_plugin)
+      const { distDir, zipPath: expectedZipPath } = defaultPackagePath(ws.artifactsRoot, data.version);
 
       // Scan dist/ for any existing ZIP files, sorted newest first
       let existingDistFiles: Array<{ file: string; path: string; sizeBytes: number; modifiedAt: string }> = [];

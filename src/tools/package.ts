@@ -4,7 +4,7 @@ import path from 'path';
 import { loggedTool } from '../lib/logger.js';
 import { WorkspaceContext } from '../lib/workspace.js';
 import { readPluginXml, writePluginXml } from '../lib/plugin-xml.js';
-import { validateForPackage, buildPluginZip } from '../lib/packager.js';
+import { validateForPackage, buildPluginZip, defaultPackagePath } from '../lib/packager.js';
 import { readQueryXml, writeQueryXml } from '../lib/query-xml.js';
 import fs from 'fs';
 
@@ -146,13 +146,13 @@ export function registerPackageTools(
 
   loggedTool(server,
     'package_plugin',
-    'Build a distributable ZIP from the plugin artifacts root. Runs pre-flight validation (plugin.xml required fields, named query parse errors, duplicate query names) before packaging. Returns the output path and file size. The default output directory can be overridden with the PS_DIST_PATH environment variable; otherwise the ZIP goes to dist/ inside the artifacts root (flat/env layouts) or beside src/ at the project root (src-based layouts).',
+    'Build a distributable ZIP from the plugin artifacts root. Runs pre-flight validation (plugin.xml required fields, named query parse errors, duplicate query names) before packaging. Returns the output path and file size. The default output directory can be overridden with the PS_DIST_PATH environment variable; otherwise the ZIP goes to dist/ at the repo root (beside src/ when plugin.xml lives in src/). The ZIP is named {repoName}-v{version}.zip.',
     {
       outputPath: z
         .string()
         .optional()
         .describe(
-          'Where to write the ZIP. Overrides PS_DIST_PATH. Defaults to PS_DIST_PATH/{pluginName}-v{version}.zip if set, otherwise to the layout-dependent dist/ folder.',
+          'Where to write the ZIP. Overrides PS_DIST_PATH. Defaults to PS_DIST_PATH/{repoName}-v{version}.zip if set, otherwise {repoRoot}/dist/{repoName}-v{version}.zip, where repoRoot is the parent of src/ when plugin.xml lives in src/, otherwise the dir containing plugin.xml.',
         ),
       force: z
         .boolean()
@@ -195,16 +195,8 @@ export function registerPackageTools(
       let resolvedOutputPath = outputPath;
       if (!resolvedOutputPath) {
         const pluginData = readPluginXml(ws.pluginXmlPath);
-        const safeName = (pluginData.name || 'plugin').replace(/[^a-zA-Z0-9._-]/g, '_');
-        const safeVersion = (pluginData.version || '0.0.0').replace(/[^a-zA-Z0-9._-]/g, '_');
-        // Priority: explicit outputPath arg > PS_DIST_PATH env var > layout default.
-        // For flat/env layouts dist/ lives inside artifactsRoot; for src-based/env-src it lives beside src/ at the project root.
-        const distDir = process.env['PS_DIST_PATH']
-          ? path.resolve(process.env['PS_DIST_PATH'])
-          : (ws.layout === 'flat' || ws.layout === 'env')
-            ? path.join(ws.artifactsRoot, 'dist')
-            : path.join(ws.artifactsRoot, '..', 'dist');
-        resolvedOutputPath = path.join(distDir, `${safeName}-v${safeVersion}.zip`);
+        // Priority: explicit outputPath arg > PS_DIST_PATH env var > {repoRoot}/dist.
+        resolvedOutputPath = defaultPackagePath(ws.artifactsRoot, pluginData.version).zipPath;
       }
 
       // Block if output already exists and force is not set

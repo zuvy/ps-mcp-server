@@ -254,7 +254,7 @@ If no workspace is detected, tools that require one will return a clear error. R
 
 1. **`outputPath` tool argument** — explicit per-call path (highest priority)
 2. **`PS_DIST_PATH` env var** — set this to any absolute directory path to use it as the default output directory across all calls
-3. **Layout default** — `dist/` inside the artifacts root for flat/env layouts (alongside `web_root`, `queries_root`, etc.), or `dist/` beside `src/` at the project root for src-based layouts
+3. **Repo default** — `dist/` at the repo root: beside `src/` when `plugin.xml` lives in `src/`, otherwise in the folder that holds `plugin.xml`
 
 To set a project-wide default, add `PS_DIST_PATH` to the `env` block in your MCP config:
 
@@ -265,7 +265,7 @@ To set a project-wide default, add `PS_DIST_PATH` to the `env` block in your MCP
 }
 ```
 
-If neither `PS_DIST_PATH` nor an explicit `outputPath` is provided, the ZIP is written to `dist/{pluginName}-v{version}.zip` in the layout-default location above. Only `plugin.xml` and the known artifact folders are zipped, so earlier ZIPs in `dist/` are never bundled. The `dist/` directory is created automatically if it does not exist.
+If neither `PS_DIST_PATH` nor an explicit `outputPath` is provided, the ZIP is written to `dist/{repoName}-v{version}.zip` in the repo-default location above, where `{repoName}` is the repo folder name. With `PS_DIST_PATH` set it is `{PS_DIST_PATH}/{repoName}-v{version}.zip`. The ZIP contains `plugin.xml` plus any of `MessageKeys`, `pagecataloging`, `queries_root`, `permissions_root`, `user_schema_root`, and `web_root` that exist. Only `plugin.xml` and the known artifact folders are zipped, so earlier ZIPs in `dist/` are never bundled. The `dist/` directory is created automatically if it does not exist.
 
 ---
 
