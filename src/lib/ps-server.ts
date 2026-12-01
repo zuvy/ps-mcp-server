@@ -60,7 +60,7 @@ function get(
         method: 'GET',
         rejectUnauthorized: false,
         headers: {
-          'User-Agent': 'ps-mcp-server/0.1.0',
+          'User-Agent': 'ps-mcp-server/0.2.0',
           Accept: 'application/json',
           Cookie: cookieHeader(jar),
         },
@@ -96,7 +96,7 @@ function post(
         method: 'POST',
         rejectUnauthorized: false,
         headers: {
-          'User-Agent': 'ps-mcp-server/0.1.0',
+          'User-Agent': 'ps-mcp-server/0.2.0',
           'Content-Type': 'application/x-www-form-urlencoded',
           'Content-Length': Buffer.byteLength(body),
           Cookie: cookieHeader(jar),

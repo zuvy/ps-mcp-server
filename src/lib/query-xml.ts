@@ -2,6 +2,7 @@ import { XMLParser } from 'fast-xml-parser';
 import { create } from 'xmlbuilder2';
 import fs from 'fs';
 import path from 'path';
+import { startTagRe, tagAttr, replaceTagAttr } from './plugin-xml.js';
 
 // ---- Types -----------------------------------------------------------------
 
@@ -260,4 +261,27 @@ export function extractSqlParams(sql: string): string[] {
     params.add(m[1]!.toLowerCase());
   }
   return Array.from(params);
+}
+
+/**
+ * Rename query names that start with `${oldNamespace}.` by editing only the
+ * name attributes of <query> start tags; the rest of the file is untouched.
+ * Writes the file only if something changed. Returns the renames made.
+ */
+export function renameQueryNamespace(
+  filePath: string,
+  oldNamespace: string,
+  newNamespace: string,
+): Array<{ old: string; new: string }> {
+  const xml = fs.readFileSync(filePath, 'utf-8');
+  const renames: Array<{ old: string; new: string }> = [];
+  const out = xml.replace(startTagRe('query', 'g'), (tag) => {
+    const name = tagAttr(tag, 'name');
+    if (!name || !name.startsWith(`${oldNamespace}.`)) return tag;
+    const renamed = newNamespace + name.slice(oldNamespace.length);
+    renames.push({ old: name, new: renamed });
+    return replaceTagAttr(tag, 'name', renamed)!;
+  });
+  if (renames.length) fs.writeFileSync(filePath, out, 'utf-8');
+  return renames;
 }

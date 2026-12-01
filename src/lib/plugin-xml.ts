@@ -315,3 +315,152 @@ export function buildPluginXml(data: PluginXmlData): string {
 export function writePluginXml(filePath: string, data: PluginXmlData): void {
   fs.writeFileSync(filePath, buildPluginXml(data), 'utf-8');
 }
+
+// ---- In-place edits -------------------------------------------------------
+// These change only the targeted text and leave every other byte of the file
+// (formatting, comments, attribute order, line endings) untouched.
+
+/** Matches a start tag; quoted attribute values may contain '>'. */
+export function startTagRe(name: string, flags = ''): RegExp {
+  return new RegExp(`<${name}(?=[\\s>/])(?:[^>"']|"[^"]*"|'[^']*')*>`, flags);
+}
+
+function escapeAttr(value: string, quote: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(new RegExp(quote, 'g'), quote === '"' ? '&quot;' : '&apos;');
+}
+
+/** Read an attribute value from a start tag's text. */
+export function tagAttr(tag: string, attr: string): string | undefined {
+  const m = tag.match(new RegExp(`\\s${attr}\\s*=\\s*(["'])([^"']*)\\1`));
+  return m?.[2];
+}
+
+/** Replace an existing attribute's value in a start tag's text. Returns null if the attribute is missing. */
+export function replaceTagAttr(tag: string, attr: string, value: string): string | null {
+  const re = new RegExp(`(\\s${attr}\\s*=\\s*)(["'])[^"']*\\2`);
+  if (!re.test(tag)) return null;
+  return tag.replace(re, (_m, pre: string, q: string) => `${pre}${q}${escapeAttr(value, q)}${q}`);
+}
+
+/** Change only one attribute of the <plugin> element. */
+export function setPluginAttribute(filePath: string, attr: string, value: string): void {
+  const xml = fs.readFileSync(filePath, 'utf-8');
+  const tag = xml.match(startTagRe('plugin'));
+  if (!tag || tag.index === undefined) throw new Error(`No <plugin> element found in ${filePath}`);
+  const newTag = replaceTagAttr(tag[0], attr, value);
+  if (newTag === null) throw new Error(`<plugin> has no ${attr} attribute in ${filePath}`);
+  fs.writeFileSync(filePath, xml.slice(0, tag.index) + newTag + xml.slice(tag.index + tag[0].length), 'utf-8');
+}
+
+/** Change only the version attribute of the <plugin> element. */
+export function setPluginVersion(filePath: string, version: string): void {
+  setPluginAttribute(filePath, 'version', version);
+}
+
+const fieldKey = (table: string, field: string) => `${table.toUpperCase()}.${field.toUpperCase()}`;
+
+function lineStart(xml: string, pos: number): number {
+  return xml.lastIndexOf('\n', pos - 1) + 1;
+}
+
+function indentAt(xml: string, pos: number): string {
+  return xml.slice(lineStart(xml, pos), pos).match(/^[ \t]*/)![0];
+}
+
+/**
+ * Remove and add <field> entries in <access_request>, touching nothing else.
+ * Fields not removed keep their exact text (including their access level).
+ * New fields go in sorted (TABLE, FIELD) position among the existing ones,
+ * using the file's indentation and line endings. Creates <access_request>
+ * before <publisher> if the file has none.
+ */
+export function editAccessFields(
+  filePath: string,
+  change: { remove?: Array<{ table: string; field: string }>; add?: AccessField[] },
+): void {
+  const xml = fs.readFileSync(filePath, 'utf-8');
+  const eol = xml.includes('\r\n') ? '\r\n' : '\n';
+  const removeKeys = new Set((change.remove ?? []).map((f) => fieldKey(f.table, f.field)));
+  const add = [...(change.add ?? [])].sort((a, b) => fieldKey(a.table, a.field).localeCompare(fieldKey(b.table, b.field)));
+  if (removeKeys.size === 0 && add.length === 0) return;
+  const fieldText = (f: AccessField) =>
+    `<field table="${escapeAttr(f.table, '"')}" field="${escapeAttr(f.field, '"')}" access="${escapeAttr(f.access, '"')}"/>`;
+
+  // Find or create the <access_request> element (open tag through close tag)
+  const open = xml.match(startTagRe('access_request'));
+  if (!open || open.index === undefined) {
+    if (add.length === 0) return;
+    const pub = xml.match(startTagRe('publisher')) ?? xml.match(/<\/plugin>/);
+    if (!pub || pub.index === undefined) throw new Error(`No <publisher> or </plugin> found in ${filePath}`);
+    const indent = indentAt(xml, pub.index);
+    const unit = indent || '  ';
+    const block =
+      `<access_request>${eol}` +
+      add.map((f) => `${indent}${unit}${fieldText(f)}${eol}`).join('') +
+      `${indent}</access_request>${eol}${indent}`;
+    fs.writeFileSync(filePath, xml.slice(0, pub.index) + block + xml.slice(pub.index), 'utf-8');
+    return;
+  }
+  const parentIndent = indentAt(xml, open.index);
+  const childIndentDefault = parentIndent + (parentIndent || '  ');
+  if (open[0].endsWith('/>')) {
+    if (add.length === 0) return;
+    const opened = open[0].replace(/\s*\/>$/, '>');
+    const block =
+      `${opened}${eol}` +
+      add.map((f) => `${childIndentDefault}${fieldText(f)}${eol}`).join('') +
+      `${parentIndent}</access_request>`;
+    fs.writeFileSync(filePath, xml.slice(0, open.index) + block + xml.slice(open.index + open[0].length), 'utf-8');
+    return;
+  }
+  const innerStart = open.index + open[0].length;
+  const closeIdx = xml.indexOf('</access_request>', innerStart);
+  if (closeIdx < 0) throw new Error(`<access_request> is not closed in ${filePath}`);
+  let inner = xml.slice(innerStart, closeIdx);
+
+  const fieldRe = /<field(?=[\s>/])(?:[^>"']|"[^"]*"|'[^']*')*?(?:\/>|>\s*<\/field>)/g;
+  const fields = () =>
+    [...inner.matchAll(fieldRe)].map((m) => ({
+      start: m.index!,
+      end: m.index! + m[0].length,
+      key: fieldKey(tagAttr(m[0], 'table') ?? '', tagAttr(m[0], 'field') ?? ''),
+    }));
+
+  // Remove: drop the whole line when the field is alone on it
+  for (const f of fields().reverse()) {
+    if (!removeKeys.has(f.key)) continue;
+    const ls = lineStart(inner, f.start);
+    const nl = inner.indexOf('\n', f.end);
+    const le = nl < 0 ? inner.length : nl + 1;
+    const aloneOnLine = /^[ \t]*$/.test(inner.slice(ls, f.start)) && /^[ \t\r]*$/.test(inner.slice(f.end, nl < 0 ? inner.length : nl));
+    inner = aloneOnLine && nl >= 0 ? inner.slice(0, ls) + inner.slice(le) : inner.slice(0, f.start) + inner.slice(f.end);
+  }
+
+  // Add: before the first existing field that sorts after it, else after the last field
+  const existing = fields();
+  const childIndent = existing.length ? indentAt(inner, existing[0].start) : childIndentDefault;
+  for (const f of add) {
+    const key = fieldKey(f.table, f.field);
+    const current = fields();
+    if (current.some((c) => c.key === key)) continue;
+    const next = current.find((c) => c.key.localeCompare(key) > 0);
+    if (next) {
+      const ls = lineStart(inner, next.start);
+      inner = inner.slice(0, ls) + `${childIndent}${fieldText(f)}${eol}` + inner.slice(ls);
+    } else if (current.length) {
+      const last = current[current.length - 1]!;
+      inner = inner.slice(0, last.end) + `${eol}${childIndent}${fieldText(f)}` + inner.slice(last.end);
+    } else if (inner.includes('\n')) {
+      // Empty or cdn_request-only block: add just before the closing tag's line
+      const ls = lineStart(inner, inner.length);
+      inner = inner.slice(0, ls) + `${childIndent}${fieldText(f)}${eol}` + inner.slice(ls);
+    } else {
+      inner = `${eol}${childIndent}${fieldText(f)}${eol}${parentIndent}`;
+    }
+  }
+
+  fs.writeFileSync(filePath, xml.slice(0, innerStart) + inner + xml.slice(closeIdx), 'utf-8');
+}
