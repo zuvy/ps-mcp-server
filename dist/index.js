@@ -1402,8 +1402,119 @@ function registerLessonResources(server, lessonsDir) {
 
 // src/tools/plugin.ts
 import { z } from "zod";
+import fs11 from "fs";
+import path8 from "path";
+
+// src/lib/packager.ts
+import archiver from "archiver";
 import fs10 from "fs";
 import path7 from "path";
+function validateForPackage(pluginXmlPath, queriesDir) {
+  const errors = [];
+  const warnings = [];
+  if (!fs10.existsSync(pluginXmlPath)) {
+    errors.push(`plugin.xml not found at ${pluginXmlPath}`);
+    return { valid: false, errors, warnings };
+  }
+  let data;
+  try {
+    data = readPluginXml(pluginXmlPath);
+  } catch (err4) {
+    errors.push(`plugin.xml parse error: ${err4}`);
+    return { valid: false, errors, warnings };
+  }
+  const rawXml = fs10.readFileSync(pluginXmlPath, "utf-8");
+  if (!rawXml.includes("http://plugin.powerschool.pearson.com")) {
+    errors.push('plugin.xml namespace must be "http://plugin.powerschool.pearson.com"');
+  }
+  if (!data.publisher.name) errors.push("<publisher name> is missing");
+  if (!data.publisher.contact.email) errors.push("<contact email> is missing");
+  if (!data.name) errors.push("<plugin name> attribute is missing");
+  else if (data.name.length > 40) errors.push(`Plugin name is ${data.name.length} chars (max 40)`);
+  if (!data.version) errors.push("<plugin version> attribute is missing");
+  if (queriesDir && fs10.existsSync(queriesDir)) {
+    const xmlFiles = fs10.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
+    for (const f of xmlFiles) {
+      try {
+        readQueryDir(queriesDir);
+      } catch (err4) {
+        errors.push(`${f}: parse error \u2014 ${err4}`);
+      }
+    }
+    try {
+      const allFiles = readQueryDir(queriesDir);
+      const nameCounts = /* @__PURE__ */ new Map();
+      for (const qf of allFiles) {
+        for (const q of qf.queries) {
+          nameCounts.set(q.name, (nameCounts.get(q.name) ?? 0) + 1);
+        }
+      }
+      for (const [name, count] of nameCounts) {
+        if (count > 1) {
+          errors.push(`Duplicate query name "${name}" across ${count} files`);
+        }
+      }
+    } catch {
+    }
+  }
+  return { valid: errors.length === 0, errors, warnings };
+}
+function defaultPackagePath(artifactsRoot, version) {
+  const projectRoot = path7.basename(artifactsRoot) === "src" ? path7.dirname(artifactsRoot) : artifactsRoot;
+  const safeName = path7.basename(projectRoot).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safeVersion = (version || "0.0.0").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const distDir = process.env["PS_DIST_PATH"] ? path7.resolve(process.env["PS_DIST_PATH"]) : path7.join(projectRoot, "dist");
+  return { distDir, zipPath: path7.join(distDir, `${safeName}-v${safeVersion}.zip`) };
+}
+async function buildPluginZip(artifactsRoot, outputPath) {
+  fs10.mkdirSync(path7.dirname(outputPath), { recursive: true });
+  return new Promise((resolve, reject) => {
+    const output = fs10.createWriteStream(outputPath);
+    const archive = archiver("zip", { zlib: { level: 9 } });
+    let fileCount = 0;
+    const archiverWarnings = [];
+    archive.on("entry", () => fileCount++);
+    archive.on("error", reject);
+    archive.on("warning", (err4) => {
+      if (err4.code === "ENOENT") {
+        archiverWarnings.push(err4.message);
+      } else {
+        reject(err4);
+      }
+    });
+    output.on("error", reject);
+    output.on("close", () => {
+      const stats = fs10.statSync(outputPath);
+      resolve({
+        outputPath,
+        sizeBytes: stats.size,
+        fileCount
+      });
+    });
+    archive.pipe(output);
+    const knownArtifactDirs = [
+      "MessageKeys",
+      "pagecataloging",
+      "queries_root",
+      "permissions_root",
+      "user_schema_root",
+      "web_root",
+      "WEB_ROOT"
+    ];
+    const includePatterns = ["plugin.xml"];
+    for (const dir of knownArtifactDirs) {
+      if (fs10.existsSync(path7.join(artifactsRoot, dir))) {
+        includePatterns.push(`${dir}/**/*`);
+      }
+    }
+    for (const pattern of includePatterns) {
+      archive.glob(pattern, { cwd: artifactsRoot });
+    }
+    archive.finalize();
+  });
+}
+
+// src/tools/plugin.ts
 function requireWorkspace(getWorkspace) {
   const ws = getWorkspace();
   if (!ws) {
@@ -1431,7 +1542,7 @@ function registerGetPluginInfo(server, getWorkspace) {
     async () => {
       const ws = requireWorkspace(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (!fs10.existsSync(pluginXmlPath)) {
+      if (!fs11.existsSync(pluginXmlPath)) {
         return {
           content: [{ type: "text", text: JSON.stringify({ error: "plugin.xml not found", path: pluginXmlPath }) }],
           isError: true
@@ -1439,16 +1550,12 @@ function registerGetPluginInfo(server, getWorkspace) {
       }
       const data = readPluginXml(pluginXmlPath);
       const dirs = ws.dirs;
-      const safeName = (data.name || "plugin").replace(/[^a-zA-Z0-9._-]/g, "_");
-      const safeVersion = (data.version || "0.0.0").replace(/[^a-zA-Z0-9._-]/g, "_");
-      const distDir = ws.layout === "flat" ? path7.join(ws.artifactsRoot, "dist") : path7.join(ws.artifactsRoot, "..", "dist");
-      const expectedZipName = `${safeName}-v${safeVersion}.zip`;
-      const expectedZipPath = path7.join(distDir, expectedZipName);
+      const { distDir, zipPath: expectedZipPath } = defaultPackagePath(ws.artifactsRoot, data.version);
       let existingDistFiles = [];
-      if (fs10.existsSync(distDir)) {
-        existingDistFiles = fs10.readdirSync(distDir).filter((f) => f.endsWith(".zip")).map((f) => {
-          const fp = path7.join(distDir, f);
-          const stat = fs10.statSync(fp);
+      if (fs11.existsSync(distDir)) {
+        existingDistFiles = fs11.readdirSync(distDir).filter((f) => f.endsWith(".zip")).map((f) => {
+          const fp = path8.join(distDir, f);
+          const stat = fs11.statSync(fp);
           return { file: f, path: fp, sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString() };
         }).sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
       }
@@ -1488,7 +1595,7 @@ function registerGetPluginInfo(server, getWorkspace) {
         },
         packaging: {
           expectedOutputPath: expectedZipPath,
-          outputAlreadyExists: fs10.existsSync(expectedZipPath),
+          outputAlreadyExists: fs11.existsSync(expectedZipPath),
           distDir,
           existingDistFiles
         }
@@ -1528,7 +1635,7 @@ function registerScaffoldPlugin(server, getWorkspace) {
     async (params) => {
       const ws = requireWorkspace(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (fs10.existsSync(pluginXmlPath) && !params.force) {
+      if (fs11.existsSync(pluginXmlPath) && !params.force) {
         return {
           content: [
             {
@@ -1576,8 +1683,8 @@ function registerScaffoldPlugin(server, getWorkspace) {
         registration: params.registrationUrl !== void 0 ? { url: params.registrationUrl } : void 0,
         openid: hasOpenId ? { host: params.openIdHost, port: params.openIdPort, links: [] } : void 0
       };
-      const dir = path7.dirname(pluginXmlPath);
-      fs10.mkdirSync(dir, { recursive: true });
+      const dir = path8.dirname(pluginXmlPath);
+      fs11.mkdirSync(dir, { recursive: true });
       writePluginXml(pluginXmlPath, data);
       return {
         content: [
@@ -1608,7 +1715,7 @@ function registerValidatePluginXml(server, getWorkspace, dict) {
     async () => {
       const ws = requireWorkspace(getWorkspace);
       const pluginXmlPath = ws.pluginXmlPath;
-      if (!fs10.existsSync(pluginXmlPath)) {
+      if (!fs11.existsSync(pluginXmlPath)) {
         return {
           content: [
             {
@@ -1634,7 +1741,7 @@ function registerValidatePluginXml(server, getWorkspace, dict) {
         };
       }
       const issues = [];
-      const rawXml = fs10.readFileSync(pluginXmlPath, "utf-8");
+      const rawXml = fs11.readFileSync(pluginXmlPath, "utf-8");
       if (!rawXml.includes("http://plugin.powerschool.pearson.com")) {
         issues.push({
           severity: "error",
@@ -1780,108 +1887,6 @@ function registerPluginTools(server, dict, getWorkspace) {
 // src/tools/package.ts
 import { z as z2 } from "zod";
 import path9 from "path";
-
-// src/lib/packager.ts
-import archiver from "archiver";
-import fs11 from "fs";
-import path8 from "path";
-function validateForPackage(pluginXmlPath, queriesDir) {
-  const errors = [];
-  const warnings = [];
-  if (!fs11.existsSync(pluginXmlPath)) {
-    errors.push(`plugin.xml not found at ${pluginXmlPath}`);
-    return { valid: false, errors, warnings };
-  }
-  let data;
-  try {
-    data = readPluginXml(pluginXmlPath);
-  } catch (err4) {
-    errors.push(`plugin.xml parse error: ${err4}`);
-    return { valid: false, errors, warnings };
-  }
-  const rawXml = fs11.readFileSync(pluginXmlPath, "utf-8");
-  if (!rawXml.includes("http://plugin.powerschool.pearson.com")) {
-    errors.push('plugin.xml namespace must be "http://plugin.powerschool.pearson.com"');
-  }
-  if (!data.publisher.name) errors.push("<publisher name> is missing");
-  if (!data.publisher.contact.email) errors.push("<contact email> is missing");
-  if (!data.name) errors.push("<plugin name> attribute is missing");
-  else if (data.name.length > 40) errors.push(`Plugin name is ${data.name.length} chars (max 40)`);
-  if (!data.version) errors.push("<plugin version> attribute is missing");
-  if (queriesDir && fs11.existsSync(queriesDir)) {
-    const xmlFiles = fs11.readdirSync(queriesDir).filter((f) => f.endsWith(".named_queries.xml"));
-    for (const f of xmlFiles) {
-      try {
-        readQueryDir(queriesDir);
-      } catch (err4) {
-        errors.push(`${f}: parse error \u2014 ${err4}`);
-      }
-    }
-    try {
-      const allFiles = readQueryDir(queriesDir);
-      const nameCounts = /* @__PURE__ */ new Map();
-      for (const qf of allFiles) {
-        for (const q of qf.queries) {
-          nameCounts.set(q.name, (nameCounts.get(q.name) ?? 0) + 1);
-        }
-      }
-      for (const [name, count] of nameCounts) {
-        if (count > 1) {
-          errors.push(`Duplicate query name "${name}" across ${count} files`);
-        }
-      }
-    } catch {
-    }
-  }
-  return { valid: errors.length === 0, errors, warnings };
-}
-async function buildPluginZip(artifactsRoot, outputPath) {
-  fs11.mkdirSync(path8.dirname(outputPath), { recursive: true });
-  return new Promise((resolve, reject) => {
-    const output = fs11.createWriteStream(outputPath);
-    const archive = archiver("zip", { zlib: { level: 9 } });
-    let fileCount = 0;
-    const archiverWarnings = [];
-    archive.on("entry", () => fileCount++);
-    archive.on("error", reject);
-    archive.on("warning", (err4) => {
-      if (err4.code === "ENOENT") {
-        archiverWarnings.push(err4.message);
-      } else {
-        reject(err4);
-      }
-    });
-    output.on("error", reject);
-    output.on("close", () => {
-      const stats = fs11.statSync(outputPath);
-      resolve({
-        outputPath,
-        sizeBytes: stats.size,
-        fileCount
-      });
-    });
-    archive.pipe(output);
-    const knownArtifactDirs = [
-      "queries_root",
-      "permissions_root",
-      "user_schema_root",
-      "web_root",
-      "WEB_ROOT"
-    ];
-    const includePatterns = ["plugin.xml"];
-    for (const dir of knownArtifactDirs) {
-      if (fs11.existsSync(path8.join(artifactsRoot, dir))) {
-        includePatterns.push(`${dir}/**/*`);
-      }
-    }
-    for (const pattern of includePatterns) {
-      archive.glob(pattern, { cwd: artifactsRoot });
-    }
-    archive.finalize();
-  });
-}
-
-// src/tools/package.ts
 import fs12 from "fs";
 function requireWorkspace2(getWorkspace) {
   const ws = getWorkspace();
@@ -2003,10 +2008,10 @@ function registerPackageTools(server, getWorkspace) {
   loggedTool(
     server,
     "package_plugin",
-    "Build a distributable ZIP from the plugin artifacts root. Runs pre-flight validation (plugin.xml required fields, named query parse errors, duplicate query names) before packaging. Returns the output path and file size. The default output directory can be overridden with the PS_DIST_PATH environment variable; otherwise the ZIP goes to dist/ inside the artifacts root (flat/env layouts) or beside src/ at the project root (src-based layouts).",
+    "Build a distributable ZIP from the plugin artifacts root. Runs pre-flight validation (plugin.xml required fields, named query parse errors, duplicate query names) before packaging. Returns the output path and file size. The default output directory can be overridden with the PS_DIST_PATH environment variable; otherwise the ZIP goes to dist/ at the repo root (beside src/ when plugin.xml lives in src/). The ZIP is named {repoName}-v{version}.zip.",
     {
       outputPath: z2.string().optional().describe(
-        "Where to write the ZIP. Overrides PS_DIST_PATH. Defaults to PS_DIST_PATH/{pluginName}-v{version}.zip if set, otherwise to the layout-dependent dist/ folder."
+        "Where to write the ZIP. Overrides PS_DIST_PATH. Defaults to PS_DIST_PATH/{repoName}-v{version}.zip if set, otherwise {repoRoot}/dist/{repoName}-v{version}.zip, where repoRoot is the parent of src/ when plugin.xml lives in src/, otherwise the dir containing plugin.xml."
       ),
       force: z2.boolean().default(false).describe("Overwrite existing output file without prompting (default: false)"),
       skipValidation: z2.boolean().default(false).describe("Skip pre-flight validation of plugin.xml and named query files (default: false)")
@@ -2039,10 +2044,7 @@ function registerPackageTools(server, getWorkspace) {
       let resolvedOutputPath = outputPath;
       if (!resolvedOutputPath) {
         const pluginData = readPluginXml(ws.pluginXmlPath);
-        const safeName = (pluginData.name || "plugin").replace(/[^a-zA-Z0-9._-]/g, "_");
-        const safeVersion = (pluginData.version || "0.0.0").replace(/[^a-zA-Z0-9._-]/g, "_");
-        const distDir = process.env["PS_DIST_PATH"] ? path9.resolve(process.env["PS_DIST_PATH"]) : ws.layout === "flat" || ws.layout === "env" ? path9.join(ws.artifactsRoot, "dist") : path9.join(ws.artifactsRoot, "..", "dist");
-        resolvedOutputPath = path9.join(distDir, `${safeName}-v${safeVersion}.zip`);
+        resolvedOutputPath = defaultPackagePath(ws.artifactsRoot, pluginData.version).zipPath;
       }
       if (fs12.existsSync(resolvedOutputPath) && !force) {
         const stat = fs12.statSync(resolvedOutputPath);
@@ -4465,7 +4467,7 @@ async function createServer() {
   }
   const server = new McpServer4({
     name: "ps-mcp",
-    version: "0.1.0"
+    version: "0.1.1"
   });
   const getWorkspace = () => detectWorkspace();
   registerTagResources(server, tagIndex);
