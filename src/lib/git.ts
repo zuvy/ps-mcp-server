@@ -47,25 +47,3 @@ export function repoName(projectRoot: string, run: Runner = execRunner): string 
   }
   return path.basename(projectRoot);
 }
-
-/**
- * Guard against acting on a different repo than the one that is open (e.g. a
- * PS_PLUGIN_ROOT left pointing at another plugin). Returns an error message if
- * `openDir` (where ps-mcp was started) is inside a different git repo than
- * `pluginRepoRoot`; null if it is the same repo or `openDir` is not in a repo.
- */
-export function otherRepoError(pluginRepoRoot: string, openDir: string, run: Runner = execRunner): string | null {
-  let openRoot: string;
-  try {
-    openRoot = repoRoot(openDir, run);
-  } catch {
-    return null;
-  }
-  if (fs.realpathSync(openRoot) === fs.realpathSync(pluginRepoRoot)) return null;
-  const pinned = process.env['PS_PLUGIN_ROOT'];
-  return (
-    `The open repo is ${openRoot}, but the plugin workspace is in ${pluginRepoRoot}` +
-    (pinned ? ` (from PS_PLUGIN_ROOT=${pinned})` : '') +
-    '. Remove PS_PLUGIN_ROOT from this repo\'s .mcp.json and .env.local, then reconnect ps-mcp (/mcp).'
-  );
-}
