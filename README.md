@@ -17,8 +17,6 @@ ps-mcp exposes three categories of capability to an MCP client:
 | `validate_plugin_xml` | Validate plugin.xml against PS requirements |
 | `bump_plugin_version` | Increment major/minor/patch or set an explicit version |
 | `package_plugin` | Pre-flight validate and build a distributable ZIP (output goes to the layout's `dist/` folder, or to `PS_DIST_PATH` if set) |
-| `release_plugin` | Check the repo, package, push a `vX.Y.Z` tag and create a GitHub release with the zip. Dry run unless `dryRun: false`. See [Releasing a plugin](#releasing-a-plugin) |
-| `scaffold_ci_workflow` | Write `.github/workflows/ci.yml`, a pull request check for the plugin repo |
 | `rename_plugin` | Refactor plugin name and all query/permission namespaces (ports `rename.rb`) |
 | `scaffold_powerquery` | Generate a named query XML file with correct column refs |
 | `list_powerqueries` | List all named queries in the workspace |
@@ -271,29 +269,6 @@ If neither `PS_DIST_PATH` nor an explicit `outputPath` is provided, the ZIP is w
 
 ---
 
-## Releasing a plugin
-
-Releases run locally through ps-mcp. GitHub Actions only runs checks.
-
-1. Set the version in a PR (by hand or with `bump_plugin_version`) and merge it. `release_plugin` never bumps or commits.
-2. Pull the default branch.
-3. Run `release_plugin` (a dry run by default). It reports the repo root, GitHub repo, version, tag and zip path, and every check: on the default branch, in sync with `origin`, no uncommitted or untracked files in the plugin package (other changes are only warnings), valid `plugin.xml`, version `X.Y.Z` and newer than every `vX.Y.Z` tag, no existing release for the tag.
-4. Run `release_plugin` with `dryRun: false`. It rebuilds the zip, pushes tag `v<version>`, and runs `gh release create … --generate-notes --verify-tag` with the zip attached.
-
-If a release fails after the tag was pushed, run it again: a tag already on GitHub at `HEAD` with no release is resumed. A crashed run can leave `.git/ps-mcp-release.lock` behind; delete it if no release is running.
-
-**Requirements:** the `gh` CLI, installed and logged in with access to the repo, and an `origin` remote on GitHub.
-
-**Pick the repo by where you open it.** Don't set `PS_PLUGIN_ROOT` per repo (in `.mcp.json` or `.env.local`): walking up from the current folder finds the open repo. Set it only to point at a plugin outside the current folder. `release_plugin` refuses to run when the git repo root isn't the folder holding the plugin (or its `src/` parent). Both `release_plugin` and `scaffold_ci_workflow` also refuse when the plugin is in a different git repo than the one ps-mcp was started in, which catches a stale `PS_PLUGIN_ROOT`.
-
-### Pull request checks
-
-`scaffold_ci_workflow` writes `.github/workflows/ci.yml` into the plugin repo (`runsOn` defaults to `self-hosted`; `force: true` overwrites). The workflow runs a standard-library Python 3 check with `python3` on pull requests, pushes to the default branch, and by hand: the same `plugin.xml` and named-query rules as `package_plugin`, an `X.Y.Z` version, well-formed XML in the package folders, and on PRs a failure if the version is lower than the latest `vX.Y.Z` tag (a notice if it's already released). It builds no zip.
-
-If a global gitignore ignores `.github`, the tool warns you; add `!.github/` to the repo's `.gitignore`. It never edits `.gitignore`, and it points out leftover `release.yml` / `scripts/github_release.py` files without deleting them.
-
----
-
 ## Plugin project layout
 
 ps-mcp supports both common layouts:
@@ -366,9 +341,7 @@ src/
 │   ├── permission-xml.ts # permission_mappings XML build
 │   ├── access-sync.ts  # Port of sync_plugin_access_request.rb
 │   ├── packager.ts     # Pre-flight validation + archiver ZIP builder
-│   ├── git.ts          # git/gh command runner (no shell), repo root + name
-│   ├── release.ts      # release_plugin checks and release steps
-│   ├── ci-template.ts  # ci.yml template + embedded Python check script
+│   ├── git.ts          # git command runner (no shell), repo root + name
 │   ├── data-dictionary.ts # CSV parser for data_dictionary.csv
 │   ├── tag-index.ts    # Tag JSON file loader/indexer
 │   └── lessons.ts      # Lessons JSON store (upsert/search/delete)
