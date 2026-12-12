@@ -26,6 +26,9 @@ export interface Lesson {
 // ---- Storage ---------------------------------------------------------------
 
 function lessonPath(lessonsDir: string, id: string): string {
+  if (!/^[a-z0-9-]{1,80}$/.test(id)) {
+    throw new Error(`Invalid lesson id "${id}": use lowercase letters, digits and hyphens only.`);
+  }
   return path.join(lessonsDir, `${id}.json`);
 }
 

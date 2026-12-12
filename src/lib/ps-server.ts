@@ -29,6 +29,22 @@ export function getPsServerStatus(server: PsServerName = DEFAULT_PS_SERVER): { c
   return config ? { configured: true, config } : { configured: false };
 }
 
+const warnedServers = new Set<PsServerName>();
+
+/**
+ * Warning that PS_USER is a full admin account. Returned once per server per
+ * session (server process) so it stays visible without repeating on every call.
+ */
+export function psAdminWarning(server: PsServerName): string | undefined {
+  if (warnedServers.has(server)) return undefined;
+  warnedServers.add(server);
+  const base =
+    'PS_USER is a full PowerSchool admin account. This tool only reads, but the same login can change anything on the server.';
+  return server === 'psprod'
+    ? `PRODUCTION: ${base} You are signed in to the live production server.`
+    : base;
+}
+
 // ---- HTTP helpers -----------------------------------------------------------
 
 function parseCookies(jar: Map<string, string>, headers: string | string[] | undefined): void {
@@ -58,7 +74,6 @@ function get(
         port: 443,
         path: url.pathname + url.search,
         method: 'GET',
-        rejectUnauthorized: false,
         headers: {
           'User-Agent': 'ps-mcp-server/0.3.0',
           Accept: 'application/json',
@@ -94,7 +109,6 @@ function post(
         port: 443,
         path: url.pathname + url.search,
         method: 'POST',
-        rejectUnauthorized: false,
         headers: {
           'User-Agent': 'ps-mcp-server/0.3.0',
           'Content-Type': 'application/x-www-form-urlencoded',

@@ -372,6 +372,18 @@ function registerScaffoldDbExtension(
         ? normalizeGroupName(params.tableName)
         : extensionGroupName;
 
+      if (!/^[A-Z0-9_$#]+$/.test(dbTableName)) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ error: `Invalid table name "${dbTableName}": use letters, digits and underscores only.` }),
+            },
+          ],
+          isError: true,
+        };
+      }
+
       // Build fields — add DCID FK for 1:1 and 1:many if not already present
       const allFields: SchemaField[] = [];
 

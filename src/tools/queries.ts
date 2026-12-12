@@ -162,6 +162,18 @@ function registerScaffoldPowerquery(
         };
       }
 
+      if (path.basename(fileName) !== fileName) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ error: 'fileName must be a plain file name, not a path' }),
+            },
+          ],
+          isError: true,
+        };
+      }
+
       // Check for duplicate query names across existing workspace files
       const existingFiles = readQueryDir(queriesDir);
       const existingNames = new Set(
