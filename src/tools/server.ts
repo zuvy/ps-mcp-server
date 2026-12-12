@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { loggedTool } from '../lib/logger.js';
-import { getPsServerStatus, fetchPsServerContext } from '../lib/ps-server.js';
+import { getPsServerStatus, fetchPsServerContext, psAdminWarning } from '../lib/ps-server.js';
 import { PS_SERVERS, PsServerName, psServerParam } from '../lib/ps-servers.js';
 
 // ---- Helpers ---------------------------------------------------------------
@@ -37,9 +37,9 @@ export function registerServerTools(server: McpServer): void {
 
       try {
         const context = await fetchPsServerContext(url, user, password);
-        return ok(context);
+        return ok({ warning: psAdminWarning(server), ...context });
       } catch (e) {
-        return err({ error: String(e) });
+        return err({ warning: psAdminWarning(server), error: String(e) });
       }
     },
   );

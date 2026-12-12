@@ -16,12 +16,21 @@ function log(level, message) {
   } catch {
   }
 }
+function summarizeParams(params) {
+  if (!params || typeof params !== "object") return "{}";
+  const parts = Object.entries(params).map(([k, v]) => {
+    if (k === "server" && typeof v === "string") return `${k}=${v}`;
+    if (typeof v === "string") return `${k}=<${v.length} chars>`;
+    if (Array.isArray(v)) return `${k}=<${v.length} items>`;
+    if (v && typeof v === "object") return `${k}=<${Object.keys(v).length} keys>`;
+    return `${k}=<${typeof v}>`;
+  });
+  return `{${parts.join(", ")}}`;
+}
 function loggedTool(server, name, description, schema, handler) {
   server.tool(name, description, schema, (async (params) => {
     const start = Date.now();
-    const paramStr = JSON.stringify(params);
-    const truncated = paramStr.length > 300 ? paramStr.slice(0, 300) + "\u2026" : paramStr;
-    log("INFO", `tool:${name} called params=${truncated}`);
+    log("INFO", `tool:${name} called params=${summarizeParams(params)}`);
     try {
       const result = await handler(params);
       const ms = Date.now() - start;
@@ -1390,6 +1399,9 @@ import { ResourceTemplate as ResourceTemplate4 } from "@modelcontextprotocol/sdk
 import fs9 from "fs";
 import path6 from "path";
 function lessonPath(lessonsDir, id) {
+  if (!/^[a-z0-9-]{1,80}$/.test(id)) {
+    throw new Error(`Invalid lesson id "${id}": use lowercase letters, digits and hyphens only.`);
+  }
   return path6.join(lessonsDir, `${id}.json`);
 }
 function safeId(raw) {
@@ -2592,6 +2604,17 @@ function registerScaffoldDbExtension(server, getWorkspace) {
       }
       const extensionGroupName = normalizeGroupName(params.extensionGroupName);
       const dbTableName = params.tableName ? normalizeGroupName(params.tableName) : extensionGroupName;
+      if (!/^[A-Z0-9_$#]+$/.test(dbTableName)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ error: `Invalid table name "${dbTableName}": use letters, digits and underscores only.` })
+            }
+          ],
+          isError: true
+        };
+      }
       const allFields = [];
       if (params.extensionType !== "independent" && params.coreTable) {
         const fkName = `${params.coreTable.toUpperCase()}DCID`;
@@ -2912,6 +2935,17 @@ function registerScaffoldPowerquery(server, dict, getWorkspace) {
             {
               type: "text",
               text: JSON.stringify({ error: 'fileName must end in ".named_queries.xml"' })
+            }
+          ],
+          isError: true
+        };
+      }
+      if (path12.basename(fileName) !== fileName) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ error: "fileName must be a plain file name, not a path" })
             }
           ],
           isError: true
@@ -3566,6 +3600,17 @@ function registerPermissionTools(server, getWorkspace) {
           isError: true
         };
       }
+      if (path14.basename(fileName) !== fileName) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ error: "fileName must be a plain file name, not a path" })
+            }
+          ],
+          isError: true
+        };
+      }
       if (!fileName.endsWith(".permission_mappings.xml")) {
         return {
           content: [
@@ -4179,6 +4224,13 @@ function getPsServerStatus(server = DEFAULT_PS_SERVER) {
   const config = getPsServerConfig(server);
   return config ? { configured: true, config } : { configured: false };
 }
+var warnedServers = /* @__PURE__ */ new Set();
+function psAdminWarning(server) {
+  if (warnedServers.has(server)) return void 0;
+  warnedServers.add(server);
+  const base = "PS_USER is a full PowerSchool admin account. This tool only reads, but the same login can change anything on the server.";
+  return server === "psprod" ? `PRODUCTION: ${base} You are signed in to the live production server.` : base;
+}
 function parseCookies(jar, headers) {
   if (!headers) return;
   const list = Array.isArray(headers) ? headers : [headers];
@@ -4201,7 +4253,6 @@ function get(url, jar) {
         port: 443,
         path: url.pathname + url.search,
         method: "GET",
-        rejectUnauthorized: false,
         headers: {
           "User-Agent": "ps-mcp-server/0.3.0",
           Accept: "application/json",
@@ -4233,7 +4284,6 @@ function post(url, jar, body) {
         port: 443,
         path: url.pathname + url.search,
         method: "POST",
-        rejectUnauthorized: false,
         headers: {
           "User-Agent": "ps-mcp-server/0.3.0",
           "Content-Type": "application/x-www-form-urlencoded",
@@ -4345,9 +4395,9 @@ function registerServerTools(server) {
       const password = process.env["PS_PASS"];
       try {
         const context = await fetchPsServerContext(url, user, password);
-        return ok3(context);
+        return ok3({ warning: psAdminWarning(server2), ...context });
       } catch (e) {
-        return err3({ error: String(e) });
+        return err3({ warning: psAdminWarning(server2), error: String(e) });
       }
     }
   );
@@ -4596,6 +4646,10 @@ async function createServer() {
     log("INFO", `Workspace detected: ${workspace.artifactsRoot} (${workspace.layout})`);
   } else {
     log("WARN", "No plugin workspace detected \u2014 set PS_PLUGIN_ROOT or open a plugin directory");
+  }
+  if (process.env["PS_USER"] && process.env["PS_PASS"]) {
+    const prod = process.env["PSPROD_URI"] ? ", including production (PSPROD_URI is set)" : "";
+    log("WARN", `PS_USER is set: a full PowerSchool admin account is configured${prod}`);
   }
   const server = new McpServer4({
     name: "ps-mcp",

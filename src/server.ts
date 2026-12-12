@@ -59,6 +59,11 @@ export async function createServer(): Promise<McpServer> {
     log('WARN', 'No plugin workspace detected — set PS_PLUGIN_ROOT or open a plugin directory');
   }
 
+  if (process.env['PS_USER'] && process.env['PS_PASS']) {
+    const prod = process.env['PSPROD_URI'] ? ', including production (PSPROD_URI is set)' : '';
+    log('WARN', `PS_USER is set: a full PowerSchool admin account is configured${prod}`);
+  }
+
   // --- Create MCP server ---
   const server = new McpServer({
     name: 'ps-mcp',

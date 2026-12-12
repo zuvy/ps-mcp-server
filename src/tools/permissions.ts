@@ -78,6 +78,18 @@ export function registerPermissionTools(
         };
       }
 
+      if (path.basename(fileName) !== fileName) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ error: 'fileName must be a plain file name, not a path' }),
+            },
+          ],
+          isError: true,
+        };
+      }
+
       if (!fileName.endsWith('.permission_mappings.xml')) {
         return {
           content: [
